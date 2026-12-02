@@ -144,7 +144,8 @@ func folderBuilds() -> Board {
 }
 
 /// A teammate's build closed but not merged, and one of yours known only from origin.
-/// Two builds claimed but not started (a branch with nothing of its own), apart from one with work.
+/// Two builds claimed but not started (a branch with nothing of its own) and one with work: the
+/// panel shows only the one with work; the window lists the claimed ones.
 func claimedNotStarted() -> Board {
     var local = BuildRow(num: "182", slug: "gift_wrap", branch: "build/182-gift-wrap", state: "", lastCommitAt: ago(60 * 26))
     local.started = false

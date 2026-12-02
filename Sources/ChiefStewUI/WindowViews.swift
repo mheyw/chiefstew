@@ -167,6 +167,18 @@ public struct RoadmapView: View {
     }
 
     @ViewBuilder private func nowSection(_ disagreements: [Roadmap.Row]) -> some View {
+        nowList(disagreements)
+        if !repo.claimed.isEmpty {
+            WindowSection(title: "Claimed, not started") {
+                ForEach(Array(repo.claimed.enumerated()), id: \.element.id) { i, card in
+                    if i > 0 { RowDivider() }
+                    ClaimedRow(card: card, now: now, actions: actions)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func nowList(_ disagreements: [Roadmap.Row]) -> some View {
         WindowSection(title: "Now") {
             if repo.now.isEmpty && disagreements.isEmpty {
                 Text("Nothing in flight.").foregroundStyle(.secondary).padding(.vertical, 4)
@@ -296,6 +308,7 @@ public struct AllReposView: View {
 
     public var body: some View {
         let live = repos.filter { !$0.now.isEmpty }
+        let claimed = repos.filter { !$0.claimed.isEmpty }
         let next = repos.filter { !$0.upNext.isEmpty }
         let anyRoadmap = repos.contains { if case .notConfigured = $0.plan { return false } else { return true } }
         let left = repos.flatMap(\.left)
@@ -307,6 +320,17 @@ public struct AllReposView: View {
                     ForEach(Array(r.now.enumerated()), id: \.element.id) { i, card in
                         if i > 0 { RowDivider() }
                         BuildRowView(card: card, now: now, actions: actions)
+                    }
+                }
+            }
+            if !claimed.isEmpty {
+                WindowSection(title: "Claimed, not started") {
+                    ForEach(claimed) { r in
+                        RepoHeading(repo: r, actions: actions)
+                        ForEach(Array(r.claimed.enumerated()), id: \.element.id) { i, card in
+                            if i > 0 { RowDivider() }
+                            ClaimedRow(card: card, now: now, actions: actions)
+                        }
                     }
                 }
             }

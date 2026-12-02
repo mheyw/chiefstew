@@ -36,6 +36,9 @@ public struct RepoView: Sendable, Equatable, Identifiable {
     public var name: String
     /// Builds status reports, as the panel shows them: those needing you first.
     public var now: [BuildCard]
+    /// Claimed, not started: a branch with nothing of its own yet. Only the window lists these;
+    /// the panel keeps to what's moving or needs you.
+    public var claimed: [BuildCard] = []
     public var plan: Plan
     /// Where the roadmap was read from, when it was.
     public var roadmap: Roadmap?
@@ -54,10 +57,11 @@ public struct RepoView: Sendable, Equatable, Identifiable {
 
     public static func make(repos: [RepoSnapshot], board: Board) -> [RepoView] {
         // Every card the board made, once: needs-you first (in its order), then in progress,
-        // then teammates'.
+        // then teammates'. Claimed builds are listed on their own.
         var seen = Set<String>()
-        let cards = (board.needsYou.compactMap(\.card) + board.inProgress + board.claimed + board.team.compactMap(\.card))
+        let cards = (board.needsYou.compactMap(\.card) + board.inProgress + board.team.compactMap(\.card))
             .filter { seen.insert($0.id).inserted }
+        let claimed = board.claimed.filter { seen.insert($0.id).inserted }
         return repos.map { repo in
             let path = repo.path
             let left = board.leftBehind.filter { $0.repoPath == path }
@@ -75,7 +79,8 @@ public struct RepoView: Sendable, Equatable, Identifiable {
                 plan = .loading
             }
             return RepoView(
-                path: path, name: repo.name, now: cards.filter { $0.repoPath == path }, plan: plan,
+                path: path, name: repo.name, now: cards.filter { $0.repoPath == path },
+                claimed: claimed.filter { $0.repoPath == path }, plan: plan,
                 roadmap: repo.roadmap, left: left, cleanup: left.isEmpty ? [] : repo.sweep?.cleanup ?? [],
                 leftNotes: notes, sweptAt: repo.sweepAt)
         }

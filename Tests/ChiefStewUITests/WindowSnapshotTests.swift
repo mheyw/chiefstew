@@ -123,6 +123,34 @@ func live(_ sweep: SweepReport? = nil) -> RepoSnapshot {
         "left-behind-none")
 }
 
+/// Claimed, not started: only the window lists these, apart from what's in flight. The panel
+/// keeps to what's moving or needs you.
+@Test @MainActor func claimedBuildsAreListedInTheWindowNotThePanel() throws {
+    var mine = BuildRow(num: "182", slug: "gift_wrap", branch: "build/182-gift-wrap", state: "", lastCommitAt: ago(60 * 26))
+    mine.started = false
+    var kais = BuildRow(num: "183", slug: "coupons", branch: "build/183-coupons", state: "", lastCommitAt: ago(60 * 24 * 9))
+    kais.started = false
+    kais.onlyOnOrigin = true
+    kais.claimedBy = "Kai"
+    kais.claimedAt = ago(60 * 24 * 9)
+    kais.mine = false
+    let snap = withRoadmap(RepoSnapshot(path: repo, status: StatusReport(builds: [b173, mine, kais]), statusAt: ago(0.2)))
+    let other = RepoSnapshot(path: "/Users/you/other-app", status: StatusReport(builds: []), statusAt: ago(0.2))
+    let board = Board.make(repos: [snap, other], agents: [], now: now)
+    #expect(board.claimed.map(\.num) == ["182", "183"])
+    let views = RepoView.make(repos: [snap, other], board: board)
+    #expect(views[0].now.map(\.num) == ["173"])
+    #expect(views[0].claimed.map(\.num) == ["182", "183"])
+    #expect(views[0].activeCount == 1)
+    try renderPage(RoadmapView(repo: views[0], now: now, actions: PanelActions()), "roadmap-claimed")
+    try renderPage(AllReposView(repos: views, now: now, actions: PanelActions()), "all-repos-claimed")
+    // The panel: only the build with work on it.
+    for dark in [false, true] {
+        let image = try #require(render(PanelView(board: board, now: now), dark: dark))
+        try write(image, "panel-claimed-hidden\(dark ? "-dark" : "")")
+    }
+}
+
 @Test func thePanelSumsUpLeftBehindAndSaysWhereDetailsGo() throws {
     let board = try #require(states.first { $0.0 == "4-left-behind" }?.1)
     #expect(board.leftSummary == "1 leaked database, 2 processes in deleted folders, 1 stray route")
