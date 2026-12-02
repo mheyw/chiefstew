@@ -79,7 +79,8 @@ private struct PanelHost: View {
                         refreshing: model.refreshing,
                         actions: model.actions(
                             openSettings: { openSettingsTab($0, model: model, openSettings) },
-                            openWindow: { showWindow($0, model: model, openWindow) }))
+                            openWindow: { showWindow($0, model: model, openWindow) }),
+                        maxBodyHeight: PanelView.screenBodyHeight())
                 }
             } else {
                 Color.clear.frame(width: PanelView.width, height: 1)

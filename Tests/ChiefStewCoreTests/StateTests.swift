@@ -478,6 +478,23 @@ func fullBoard(agents: [AgentState] = [], sweep: SweepReport? = nil, error: Repo
         repos: [RepoSnapshot(path: "/r", status: StatusReport(builds: [row]))], agents: [agent], claude: claude,
         now: now)
     #expect(b.agentsWorking == [RepoAgents(repoPath: "/r", repoName: "r", sessions: ["a"])])
+    // Only a parked build is listed, so the panel still says Claude is working there.
+    #expect(b.agentsUnshown == b.agentsWorking)
+}
+
+/// Sessions in a repo's main checkout while its builds are listed: the builds already say where
+/// the work is, so the panel doesn't add a "Claude in" row for that repo. Another repo's still shows.
+@Test func aRepoWhoseBuildsAreListedGetsNoAgentsRow() {
+    let row = BuildRow(num: "012", slug: "checkout", branch: "build/012-checkout", lastCommitAt: now, worktree: "/r/wt-012")
+    let a = AgentState(session: "a", repo: "/r", path: "/r", lastEventAt: now, lastKind: "agent.resumed")
+    let o = AgentState(session: "o", repo: "/o", path: "/o", lastEventAt: now, lastKind: "agent.resumed")
+    var claude = ClaudeSessions()
+    claude.update(["a": .busy, "o": .busy], at: now)
+    let b = Board.make(
+        repos: [RepoSnapshot(path: "/r", status: StatusReport(builds: [row])), RepoSnapshot(path: "/o", status: StatusReport(builds: []))],
+        agents: [a, o], claude: claude, now: now)
+    #expect(b.agentsWorking.map(\.repoPath) == ["/o", "/r"])
+    #expect(b.agentsUnshown.map(\.repoPath) == ["/o"])
 }
 
 /// Two builds reporting the same checkout can't say which one a session is on: both carry it.

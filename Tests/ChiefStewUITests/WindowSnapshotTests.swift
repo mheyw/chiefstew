@@ -183,3 +183,34 @@ func live(_ sweep: SweepReport? = nil) -> RepoSnapshot {
         try write(image, "panel-budget\(dark ? "-dark" : "")")
     }
 }
+
+/// A panel with many builds stops at `maxBodyHeight` and scrolls between its fixed header and
+/// footer, instead of running off the bottom of the screen. Hosted in a real view, since the
+/// switch to scrolling follows a measurement.
+@Test @MainActor func aLongPanelScrollsInsteadOfRunningOffTheScreen() throws {
+    let rows = (0..<14).map { i in
+        BuildRow(num: "\(300 + i)", slug: "build_\(i)", branch: "build/\(300 + i)-b", state: "Phase 5 — Implement", lastCommitAt: ago(Double(10 + i)))
+    }
+    let board = Board.make(
+        repos: [RepoSnapshot(path: repo, status: StatusReport(builds: rows), statusAt: ago(0.2))], agents: [], now: now)
+    func height(_ max: CGFloat?) -> CGFloat {
+        let host = NSHostingView(rootView: PanelView(board: board, now: now, maxBodyHeight: max))
+        let window = NSWindow(contentRect: .init(x: 0, y: 0, width: PanelView.width, height: 400), styleMask: [], backing: .buffered, defer: false)
+        window.contentView = host
+        for _ in 0..<5 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+        }
+        return host.fittingSize.height
+    }
+    let full = height(nil)
+    let capped = height(300)
+    #expect(full > 900)
+    #expect(capped < 300 + 200 && capped > 300)
+    // Short enough to fit: no change.
+    let short = Board.make(
+        repos: [RepoSnapshot(path: repo, status: StatusReport(builds: [b173]), statusAt: ago(0.2))], agents: [], now: now)
+    let a = NSHostingView(rootView: PanelView(board: short, now: now, maxBodyHeight: 300)).fittingSize.height
+    let b = NSHostingView(rootView: PanelView(board: short, now: now)).fittingSize.height
+    #expect(a == b)
+}

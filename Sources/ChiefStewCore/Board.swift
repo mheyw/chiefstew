@@ -274,6 +274,14 @@ public struct Board: Sendable, Equatable {
     public var buildCount: Int {
         Set(needsYou.compactMap { $0.card?.id } + active.map(\.id)).count
     }
+    /// The agents rows the panel shows: only for repos with no build in the panel. A repo whose
+    /// builds are already listed says where the work is; a row for sessions in its main checkout
+    /// would repeat them (and sessions started there can't be tied to a build without guessing).
+    public var agentsUnshown: [RepoAgents] {
+        // A parked build was set aside, so a session working in its repo isn't on it.
+        let shown = Set(needsYou.compactMap { $0.card?.repoPath } + active.map(\.repoPath))
+        return agentsWorking.filter { !shown.contains($0.repoPath) }
+    }
     /// In-progress builds that aren't parked.
     public var active: [BuildCard] { inProgress.filter { !$0.parked } }
     public var parkedCount: Int { inProgress.count - active.count }

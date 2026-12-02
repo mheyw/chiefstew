@@ -1,3 +1,4 @@
+import AppKit
 import ChiefStewCore
 import SwiftUI
 
@@ -45,16 +46,28 @@ public struct PanelView: View {
     /// A refresh the owner asked for is running.
     var refreshing: Bool
     var actions: PanelActions
+    /// The tallest the sections may grow before they scroll; nil never scrolls (snapshots).
+    var maxBodyHeight: CGFloat?
+    /// The sections' own height, measured, so they only scroll when they'd run off the screen.
+    @State private var bodyHeight: CGFloat = 0
 
     public init(
         board: Board, now: Date, update: UpdateBanner? = nil, refreshing: Bool = false,
-        actions: PanelActions = PanelActions()
+        actions: PanelActions = PanelActions(), maxBodyHeight: CGFloat? = nil
     ) {
         self.board = board
         self.now = now
         self.update = update
         self.refreshing = refreshing
         self.actions = actions
+        self.maxBodyHeight = maxBodyHeight
+    }
+
+    /// Room for the sections on the screen the panel opens on: its visible height, less the
+    /// header, footer and a margin, so the footer is never cut off.
+    @MainActor public static func screenBodyHeight() -> CGFloat {
+        let visible = (NSScreen.main ?? NSScreen.screens.first)?.visibleFrame.height ?? 800
+        return max(240, visible - 150)
     }
 
     public var body: some View {
@@ -65,17 +78,38 @@ public struct PanelView: View {
             if isEmpty {
                 empty
             } else {
-                if !board.problems.isEmpty { section { problems } }
-                if !board.needsYou.isEmpty { section { needsYou } }
-                if !board.inProgress.isEmpty || !board.agentsWorking.isEmpty { section { inProgress } }
-                if !board.team.isEmpty { section { team } }
-                if !board.leftBehind.isEmpty || !board.leftNotes.isEmpty { section { leftBehind } }
+                scrolling(sections)
             }
             Divider()
             footer
         }
         .frame(width: Self.width, alignment: .leading)
         .font(.system(size: 13))
+    }
+
+    /// The sections as they are, until they're taller than `maxBodyHeight`; then they scroll
+    /// between the fixed header and footer.
+    @ViewBuilder private func scrolling<Content: View>(_ content: Content) -> some View {
+        let measured = content
+            .fixedSize(horizontal: false, vertical: true)
+            .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { bodyHeight = $0 }
+        if let max = maxBodyHeight, bodyHeight > max {
+            ScrollView(.vertical) { measured }
+                .frame(height: max)
+                .scrollBounceBehavior(.basedOnSize)
+        } else {
+            measured
+        }
+    }
+
+    private var sections: some View {
+        VStack(alignment: .leading, spacing: 0) {
+                if !board.problems.isEmpty { section { problems } }
+                if !board.needsYou.isEmpty { section { needsYou } }
+                if !board.inProgress.isEmpty || !board.agentsUnshown.isEmpty { section { inProgress } }
+                if !board.team.isEmpty { section { team } }
+                if !board.leftBehind.isEmpty || !board.leftNotes.isEmpty { section { leftBehind } }
+        }
     }
 
     private func updateLine(_ update: UpdateBanner) -> some View {
@@ -108,7 +142,7 @@ public struct PanelView: View {
     }
 
     private var isEmpty: Bool {
-        board.problems.isEmpty && board.needsYou.isEmpty && board.inProgress.isEmpty && board.agentsWorking.isEmpty
+        board.problems.isEmpty && board.needsYou.isEmpty && board.inProgress.isEmpty && board.agentsUnshown.isEmpty
             && board.team.isEmpty && board.leftBehind.isEmpty && board.leftNotes.isEmpty
     }
 
@@ -258,7 +292,7 @@ public struct PanelView: View {
                 if i > 0 { RowDivider() }
                 BuildRowView(card: card, now: now, actions: actions)
             }
-            ForEach(Array(board.agentsWorking.enumerated()), id: \.element.id) { i, agents in
+            ForEach(Array(board.agentsUnshown.enumerated()), id: \.element.id) { i, agents in
                 if i > 0 || !board.inProgress.isEmpty { RowDivider() }
                 AgentsRow(agents: agents, actions: actions)
             }
