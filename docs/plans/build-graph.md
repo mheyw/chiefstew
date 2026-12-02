@@ -250,7 +250,7 @@ The emitter rules (§ 2) are unchanged. Every existing build event already refre
      - **`columns.depends` takes a list of headers.**
      - **A depends cell is its leading list of IDs**, after dropping struck-through text and `(…)` notes; a word with no digit counts only if it's a row's ID. The first rule (every ID-shaped word) read notes, dates and plain words as links.
      - **Not modelled yet, so shown as ready:** a build waiting on something outside the plan (an external trigger), and an order that isn't a dependency ("after 020" as a preference). Decide with the owner whether either needs a field before phase 2.
-   - **Open:** `check` reads no status, so a `dependsOn` naming a live build that isn't in the plan is "unknown" there but resolves in `plan` and `ready`. The wizard's live check runs a plan command without the login PATH, so a command starting with `node` can't be found there (the CLI's `check` uses the login PATH).
+   - `check` reads status from the built-in engine (never a status command), so a `dependsOn` naming a live build outside the plan resolves there as in `plan` and `ready`; for a status-command repo, its unknown-ID list says a live build would still resolve. The wizard's live check runs a plan command with the app's login PATH.
 2. **The Graph tab.** `GraphLayout` with unit tests (determinism, ranks, no overlaps, stability when only status changes), `GraphView`, `BuildInspector`, `WindowTab.graph`, `RoadmapPlan` built from `[Build]`, a demo (`dev/demo.sh graph`), and snapshots.
 3. **Events and artefacts.** CloudEvents in the inbox, `build.changed`, and gate digests with "changed since approved".
 4. **Later, only if real use asks:**

@@ -34,7 +34,12 @@ extension WorkflowCheck {
             lines.append("⚠ Both \"plan\" and \"roadmap\" are set: builds come from the plan; the roadmap is still read for the Roadmap tab.")
         }
 
-        let graph = BuildGraph.make(plan: plan, repoID: c.repoID(repo: repo), snapshot: RepoSnapshot(path: repo))
+        // Status from the built-in engine (it runs nothing from the repo), so a dependency on a
+        // live build the plan doesn't list resolves here as it does in `plan` and `ready`. A
+        // status command isn't run by check; such a link may still resolve there.
+        var snapshot = RepoSnapshot(path: repo)
+        if let spec = c.workflow { snapshot.status = WorkflowEngine(repo: repo, spec: spec).run().report }
+        let graph = BuildGraph.make(plan: plan, repoID: c.repoID(repo: repo), snapshot: snapshot)
         let builds = plan.builds
         var counts: [Lifecycle: Int] = [:]
         for b in builds { counts[b.spec.lifecycle, default: 0] += 1 }
@@ -83,7 +88,10 @@ extension WorkflowCheck {
         if !isRoadmap {
             list("Duplicates (the first wins)", plan.duplicates.map { "\($0.num) on line \($0.line), first on line \($0.firstLine)" })
         }
-        list("Unknown IDs in dependsOn (not in the plan)", graph.unknown.map { "\($0.from) → \($0.to)\(at($0.from))" })
+        let unknownTitle = c.status != nil
+            ? "Unknown IDs in dependsOn (not in the plan; status isn't read by check, so a live build would resolve in chiefstew ready)"
+            : "Unknown IDs in dependsOn (not in the plan or status)"
+        list(unknownTitle, graph.unknown.map { "\($0.from) → \($0.to)\(at($0.from))" })
         list("Links to other repos (not followed yet)", graph.otherRepo.map { "\($0.from) → \($0.to)\(at($0.from))" })
         list("Cycles (none of these can be ready)", graph.cycles.map { ($0 + [$0[0]]).joined(separator: " → ") })
         if isRoadmap, let r = plan.roadmap, let section = c.roadmap?.dependsSection {

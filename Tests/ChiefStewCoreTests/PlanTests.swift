@@ -586,3 +586,17 @@ private let linkedRoadmap = """
     #expect(r.text.contains("Links tables (\"Order of work\"): 5 rows read, links for 4 IDs"))
     #expect(r.text.contains("line 11 016 ← 012"))
 }
+
+@Test func checkResolvesALinkToALiveBuildTheEngineFinds() throws {
+    let config = ##"{ v: 1, workflow: { builds: { from: "branches", branch: "build/{num}-{slug}" } }, plan: { file: "docs/plan.jsonl" } }"##
+    let repo = try planRepo(line("013", "Saved cards", #","dependsOn":["020"]"#) + "\n", config: config)
+    #expect(WorkflowCheck.run(repo: repo.path).text.contains("013 → 020"))
+    // A build branch makes 020 live: the link resolves, as it does in `chiefstew ready`.
+    try git(repo, "checkout", "-q", "-b", "build/020-typo")
+    try write(repo, "x.txt", "x")
+    try commit(repo, "wip")
+    try git(repo, "checkout", "-q", "main")
+    let r = WorkflowCheck.run(repo: repo.path)
+    #expect(!r.text.contains("Unknown IDs"))
+    #expect(r.ok)
+}
