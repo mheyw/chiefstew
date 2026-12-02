@@ -8,6 +8,8 @@ struct ChiefStewApp: App {
     @State private var model: AppModel
 
     init() {
+        // Before anything starts: `--help` prints where the CLI is, and a second copy quits.
+        LaunchGuard.run()
         let model = AppModel()
         model.start()
         _model = State(initialValue: model)
