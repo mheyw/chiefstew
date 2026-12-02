@@ -402,6 +402,39 @@ private let typical = """
     #expect(rows[1].phases?.map { $0.skipped == true } == [false, true, false])  // the default's route
 }
 
+/// A skip rule with `lanes` applies to every route it names; `lane` is kept for older copies.
+@Test func aSkipRuleWithLanesSkipsForEveryRouteNamed() throws {
+    let (repo, _) = try sampleRepo()
+    for (num, lane) in [("012_login", "tidy"), ("013_billing", "quick"), ("014_search", "full")] {
+        try write(repo, "work/\(num)/STATUS.md", "Building\nLane: \(lane)\n")
+        try write(repo, "work/\(num)/PLAN.md", plan)
+    }
+    let spec = try WorkflowSpec.parse([
+        "builds": ["from": "folders", "folder": "work/{num}_{slug}"],
+        "lane": ["file": "STATUS.md", "match": "^Lane: (?<lane>\\w+)"],
+        "phases": [
+            "file": "PLAN.md", "section": "Phases", "list": "checkboxes",
+            "skip": ["lane": "quick", "lanes": ["quick", "tidy"], "phases": [2, 3]],
+        ],
+    ]).get()
+    let rows = WorkflowEngine(repo: repo.path, spec: spec).run().report.builds
+    #expect(rows.map(\.lane) == ["tidy", "quick", "full"])
+    #expect(rows[0].phases?.map { $0.skipped == true } == [false, true, true])
+    #expect(rows[1].phases?.map { $0.skipped == true } == [false, true, true])
+    #expect(rows[2].phases?.map { $0.skipped == true } == [false, false, false])
+}
+
+@Test func aSkipRuleWhoseLanesIsNotAListOfNamesIsReported() {
+    guard case .failure(let p) = WorkflowSpec.parse([
+        "builds": ["from": "worktrees"],
+        "phases": [
+            "file": "PLAN.md", "list": "checkboxes",
+            "skip": ["lane": "quick", "lanes": [1], "phases": [2]],
+        ],
+    ] as [String: Any]) else { Issue.record("expected a problem"); return }
+    #expect(p.list.map(\.path) == ["workflow.phases.skip.lanes"])
+}
+
 private func commit(_ dir: URL, as name: String, _ email: String, _ message: String) throws {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/usr/bin/git")

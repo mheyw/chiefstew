@@ -473,7 +473,8 @@ public struct WorkflowEngine: Sendable {
                 var phases = Self.phases(text, rule.list)
                 if let skip = spec.skip {
                     for i in phases.indices {
-                        phases[i].skipped = route == skip.lane && skip.phases.contains(phases[i].n)
+                        phases[i].skipped = route.map { $0 == skip.lane || skip.lanes?.contains($0) == true } == true
+                            && skip.phases.contains(phases[i].n)
                     }
                 }
                 row.phases = phases.isEmpty ? nil : phases

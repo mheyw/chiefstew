@@ -72,7 +72,9 @@ public struct WorkflowSpec: Sendable, Equatable {
     /// status (contract § 4b: builds in flight only); a roadmap still lists it.
     public var done: String?
     public var phases: ListRule?
-    public var skip: (lane: String, phases: [Int])?
+    /// `lanes`, when given, names every route the rule applies to; `lane` stays required so an
+    /// older copy, which reads `lane` alone, still reads the rule.
+    public var skip: (lane: String, lanes: [String]?, phases: [Int])?
     public var gates: GateRule?
     public var tasks: Locator?
     /// The phases the tasks belong to: they're reported only while one of them is active.
@@ -87,7 +89,7 @@ public struct WorkflowSpec: Sendable, Equatable {
         a.builds == b.builds && a.includeRemote == b.includeRemote && a.folder == b.folder && a.state == b.state && a.lane == b.lane
             && a.title == b.title && a.parked == b.parked && a.closed == b.closed && a.merged == b.merged && a.done == b.done
             && a.phases == b.phases
-            && a.skip?.lane == b.skip?.lane && a.skip?.phases == b.skip?.phases && a.gates == b.gates
+            && a.skip?.lane == b.skip?.lane && a.skip?.lanes == b.skip?.lanes && a.skip?.phases == b.skip?.phases && a.gates == b.gates
             && a.tasks == b.tasks && a.tasksPhases == b.tasksPhases && a.budget == b.budget
     }
 
@@ -243,7 +245,13 @@ public struct WorkflowSpec: Sendable, Equatable {
         {
             spec.phases = ListRule(at: at, list: list)
             if let s = o["skip"] as? [String: Any] {
-                if let lane = s["lane"] as? String, let n = s["phases"] as? [Int] { spec.skip = (lane, n) } else {
+                if let lane = s["lane"] as? String, let n = s["phases"] as? [Int] {
+                    if let l = s["lanes"], !(l is [String]) {
+                        fail("workflow.phases.skip.lanes", "needs a list of route names: [\"…\"]")
+                    } else {
+                        spec.skip = (lane, s["lanes"] as? [String], n)
+                    }
+                } else {
                     fail("workflow.phases.skip", "needs {\"lane\": \"…\", \"phases\": [numbers]}")
                 }
             }
