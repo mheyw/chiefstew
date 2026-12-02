@@ -16,24 +16,29 @@
 //       Prints the repo's build status as contract JSON (§ 4): from its .chiefstew.json workflow
 //       (the built-in engine) or its status command.
 //
-//   chiefstew check [--repo path]
+//   chiefstew check [--repo path] [--worktree]
 //       Explains what Chief Stew makes of the repo's .chiefstew.json workflow: every build, and per
 //       field what matched or why not. Exits 1 if anything didn't resolve. For agents to iterate.
 //
 //   chiefstew init [--repo path] [--force]
 //       Writes a starter .chiefstew.json (uncommitted) based on the repo's worktrees and branches.
 //
-//   chiefstew roadmap [--repo path] [--workflow file]
+//   chiefstew roadmap [--repo path] [--workflow file] [--worktree]
 //       Prints the repo's roadmap as Chief Stew read it, as JSON. For diagnosis only: the shape
 //       isn't part of the contract.
+//
+//   --worktree (check, roadmap, plan, ready): read the roadmap or plan file from the working
+//       tree instead of the default branch, to preview an edit before committing it.
 //
 //   chiefstew plan [--repo path] [--workflow file]
 //       Prints the repo's plan joined with status as a chiefstew/v1 BuildList (contract § 4d):
 //       every build with its computed status, unlocks and conditions.
 //
-//   chiefstew ready [--repo path | --all] [--workflow file]
+//   chiefstew ready [--repo path | --all] [--workflow file] [--worktree] [--backlog]
 //       Prints a BuildList of the builds whose Ready condition is True, in plan order. `--all`
-//       covers every repo registered in Chief Stew.
+//       covers every repo registered in Chief Stew. On stderr, for a person: why each build
+//       marked next isn't ready, and how many are in the backlog. `--backlog`: the backlog's
+//       builds instead.
 //
 //   chiefstew prompt [roadmap|plan] [--repo path]
 //       Prints the setup prompt, for any coding agent: chiefstew prompt | claude -p
@@ -54,11 +59,12 @@ func usage() -> Never {
         Data(
             """
             usage: chiefstew status [--repo path] [--workflow file]   build status as contract JSON
-                   chiefstew check  [--repo path] [--workflow file]   explain the repo's workflow description
+                   chiefstew check  [--repo path] [--workflow file] [--worktree]   explain the repo's workflow description
                    chiefstew init   [--repo path] [--force]   write a starter .chiefstew.json
-                   chiefstew roadmap [--repo path] [--workflow file]  the roadmap as read, as JSON
-                   chiefstew plan   [--repo path] [--workflow file]   the plan with computed status (BuildList)
-                   chiefstew ready  [--repo path | --all] [--workflow file]  builds that can start now (BuildList)
+                   chiefstew roadmap [--repo path] [--workflow file] [--worktree]  the roadmap as read, as JSON
+                   chiefstew plan   [--repo path] [--workflow file] [--worktree]   the plan with computed status (BuildList)
+                   chiefstew ready  [--repo path | --all] [--workflow file] [--worktree] [--backlog]
+                                    builds that can start now (BuildList); --backlog: the backlog
                    chiefstew prompt [roadmap|plan] [--repo path]   print the setup prompt for a coding agent
                    chiefstew emit <kind> [--build nnn] [--gate name] [--phase n] [--slug s]
                                   [--lane l] [--message text] [--session id] [--agent a] [--repo path]
@@ -272,7 +278,7 @@ func workflowArg(_ rest: [String]) -> String? {
 
 func check(_ rest: [String]) -> Never {
     let repo = repoArg(rest)
-    let r = WorkflowCheck.run(repo: repo, file: workflowArg(rest), client: loginClient())
+    let r = WorkflowCheck.run(repo: repo, file: workflowArg(rest), client: loginClient(), worktree: rest.contains("--worktree"))
     print(r.text)
     // From Chief Stew's journal: does this repo also send agent events of its own?
     var state = EventState()
@@ -332,7 +338,8 @@ func roadmap(_ rest: [String]) -> Never {
     case .success(let c): config = c
     }
     if let p = config.roadmapProblem { fail(p) }
-    guard let spec = config.roadmap else { fail("No roadmap in .chiefstew.json. Try: chiefstew prompt roadmap") }
+    guard var spec = config.roadmap else { fail("No roadmap in .chiefstew.json. Try: chiefstew prompt roadmap") }
+    spec.fromWorktree = rest.contains("--worktree")
     switch RoadmapReader.read(repo: repo, spec: spec) {
     case .failure(let p): fail(p.message + (p.hint.map { "\n\($0)" } ?? ""))
     case .success(let r):
@@ -358,12 +365,13 @@ func loginClient() -> StatusClient {
 /// One repo's plan joined with its status and agents: what `plan` and `ready` print.
 /// Problems go in `errors`; a graph is still returned when only status failed. No graph and no
 /// errors: the repo has no plan or roadmap.
-func buildGraph(repo: String, file: String?, client: StatusClient) -> (graph: BuildGraph?, errors: [String]) {
-    let config: RepoConfig
+func buildGraph(repo: String, file: String?, client: StatusClient, worktree: Bool = false) -> (graph: BuildGraph?, errors: [String]) {
+    var config: RepoConfig
     switch RepoConfig.load(repo: repo, file: file) {
     case .failure(let e): return (nil, [e.description])
     case .success(let c): config = c
     }
+    config.fromWorktree = worktree
     guard let read = PlanReader.read(repo: repo, config: config, client: client) else { return (nil, []) }
     let plan: Plan
     switch read {
@@ -404,7 +412,7 @@ func buildGraph(repo: String, file: String?, client: StatusClient) -> (graph: Bu
 func planCommand(_ rest: [String], readyOnly: Bool) -> Never {
     var repos: [String]
     if rest.contains("--all") {
-        guard readyOnly else { usage() }
+        guard readyOnly, !rest.contains("--worktree") else { usage() }
         // The app's own defaults domain: its bundle ID, read from the enclosing app.
         let app = selfURL().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
         let id = Bundle(url: app)?.bundleIdentifier ?? RegisteredRepos.defaultBundleID
@@ -421,7 +429,7 @@ func planCommand(_ rest: [String], readyOnly: Bool) -> Never {
     var failed = false
     var read = false
     for repo in repos {
-        let (graph, errors) = buildGraph(repo: repo, file: workflowArg(rest), client: client)
+        let (graph, errors) = buildGraph(repo: repo, file: workflowArg(rest), client: client, worktree: rest.contains("--worktree"))
         for e in errors {
             let prefix = repos.count > 1 ? "\(URL(fileURLWithPath: repo).lastPathComponent): " : ""
             FileHandle.standardError.write(Data("\(prefix)\(e)\n".utf8))
@@ -436,7 +444,16 @@ func planCommand(_ rest: [String], readyOnly: Bool) -> Never {
             continue
         }
         read = true
-        items += readyOnly ? graph.ready : graph.builds
+        if !readyOnly {
+            items += graph.builds
+        } else if rest.contains("--backlog") {
+            items += graph.backlog
+        } else {
+            items += graph.ready
+            // For a person reading: stdout stays the contract's BuildList.
+            let label = repos.count > 1 ? URL(fileURLWithPath: repo).lastPathComponent : nil
+            for note in graph.readyNotes(repoLabel: label) { FileHandle.standardError.write(Data("\(note)\n".utf8)) }
+        }
     }
     if !read && !rest.contains("--all") { exit(1) }
     print(BuildList(items: items, generatedAt: Date()).json())

@@ -17,10 +17,15 @@ public enum WorkflowCheck {
     ///   pass one with the login PATH. The default uses this process's environment.
     public static func run(
         repo: String, file: String? = nil,
-        client: StatusClient = StatusClient(node: nil, environment: ProcessInfo.processInfo.environment)
+        client: StatusClient = StatusClient(node: nil, environment: ProcessInfo.processInfo.environment),
+        worktree: Bool = false
     ) -> Result {
         let repo = PathMatch.normalize(repo)
-        let config = RepoConfig.load(repo: repo, file: file)
+        let config = RepoConfig.load(repo: repo, file: file).map { c -> RepoConfig in
+            var c = c
+            c.fromWorktree = worktree
+            return c
+        }
         var result = workflow(repo: repo, config: config, file: file)
         guard case .success(let c) = config else { return result }
         if !c.unknownKeys.isEmpty {
@@ -134,8 +139,8 @@ public enum WorkflowCheck {
         let rows = roadmap.rows
         var counts: [RowStatus: Int] = [:]
         for r in rows { counts[r.status, default: 0] += 1 }
-        let words: [RowStatus: String] = [.done: "done", .folded: "folded", .dropped: "dropped", .active: "in progress", .next: "next", .planned: "planned"]
-        let breakdown = [RowStatus.done, .active, .next, .planned, .folded, .dropped]
+        let words: [RowStatus: String] = [.done: "done", .folded: "folded", .dropped: "dropped", .active: "in progress", .next: "next", .planned: "planned", .backlog: "in the backlog"]
+        let breakdown = [RowStatus.done, .active, .next, .planned, .backlog, .folded, .dropped]
             .compactMap { s in counts[s].map { "\($0) \(words[s]!)" } }.joined(separator: ", ")
         let named = roadmap.groups.contains { !$0.name.isEmpty }
         if rows.isEmpty {
@@ -148,8 +153,9 @@ public enum WorkflowCheck {
             lines.append("")
             for g in roadmap.groups {
                 let done = g.rows.filter { $0.status == .done }.count
-                let toDo = g.rows.filter { [.planned, .next, .active].contains($0.status) }.count
-                lines.append("  line \(g.line)  \(g.name): \(g.rows.count) row\(g.rows.count == 1 ? "" : "s") (\(done) done, \(toDo) to do)")
+                let toDo = g.rows.filter { [.planned, .next, .active, .backlog].contains($0.status) }.count
+                let backlog = g.rows.filter { $0.status == .backlog }.count
+                lines.append("  line \(g.line)  \(g.name): \(g.rows.count) row\(g.rows.count == 1 ? "" : "s") (\(done) done, \(toDo) to do\(backlog == 0 ? "" : ", \(backlog) in the backlog"))")
             }
         }
         func list(_ title: String, _ items: [String]) {

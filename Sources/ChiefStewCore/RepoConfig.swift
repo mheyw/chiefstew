@@ -38,6 +38,11 @@ public struct RepoConfig: Sendable, Equatable {
         (workflow?.warnings ?? []) + (roadmap?.warnings ?? []) + planWarnings
     }
     var planWarnings: [WorkflowSpec.Problem] = []
+    /// Read the roadmap and plan file from the working tree (the CLI's `--worktree`), not the
+    /// default branch. Never set from the file.
+    public var fromWorktree = false {
+        didSet { roadmap?.fromWorktree = fromWorktree }
+    }
 
     /// The repo's stable ID (contract § 4a): `id`, else the repo folder's name.
     public func repoID(repo: String) -> String {

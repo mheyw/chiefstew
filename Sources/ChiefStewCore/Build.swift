@@ -7,6 +7,9 @@ import Foundation
 /// Where a build stands, as its author wrote it. The same words as a roadmap row's status.
 public enum Lifecycle: String, Sendable, Equatable, Codable, CaseIterable {
     case planned, next, active, done, folded, dropped
+    /// Planned but not yet placed: never `Ready`, and listed apart (`chiefstew ready --backlog`)
+    /// so it can be triaged in bulk.
+    case backlog
 
     init(_ status: RowStatus) { self = Lifecycle(rawValue: status.rawValue) ?? .planned }
 

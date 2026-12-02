@@ -715,3 +715,41 @@ private func commit(_ dir: URL, _ message: String, at date: String) throws {
     let noState = WorkflowSpec.parse(["builds": ["from": "branches", "branch": "t/{slug}"], "merged": ["state": "x"]])
     if case .success = noState { Issue.record("merged without state must fail") }
 }
+
+/// A build started from a commit on main (its claim recorded there) has no commits of its own,
+/// so git alone can't tell it from a merged one. With a `merged` rule, main's record decides.
+@Test func aJustStartedBranchIsntMergedWhenTheRepoRecordsMerges() throws {
+    let (repo, _) = try sampleRepo()
+    // Claimed: the claim is a commit on main, and the branch starts there.
+    try write(repo, "work/claimed/state.md", "Claimed\n")
+    try run(repo, "add", ".")
+    try commit(repo, "claim", at: "2030-01-01T10:00:00Z")
+    try run(repo, "branch", "-q", "task/claimed", "main")
+    // Done: its work was fast-forwarded into main, and main recorded the merge.
+    try run(repo, "checkout", "-q", "-b", "task/done", "main")
+    try write(repo, "done.txt", "done")
+    try write(repo, "work/done/state.md", "Building\n")
+    try run(repo, "add", ".")
+    try commit(repo, "work", at: "2030-01-01T11:00:00Z")
+    try run(repo, "checkout", "-q", "main")
+    try run(repo, "merge", "-q", "--ff-only", "task/done")
+    try write(repo, "work/done/state.md", "Building, merged abc123\n")
+    try run(repo, "add", ".")
+    try commit(repo, "record merge", at: "2030-01-01T12:00:00Z")
+
+    let base: [String: Any] = [
+        "builds": ["from": "branches", "branch": "task/{slug}", "folder": "work/{slug}"],
+        "state": ["file": "state.md"],
+    ]
+    // Without a record, git can't tell them apart: both look merged.
+    let without = WorkflowEngine(repo: repo.path, spec: try WorkflowSpec.parse(base).get()).runExplained()
+    #expect(!without.report.builds.map(\.slug).contains("claimed"))
+
+    var withMerged = base
+    withMerged["merged"] = ["state": "merged \\w+$"]
+    let r = WorkflowEngine(repo: repo.path, spec: try WorkflowSpec.parse(withMerged).get()).runExplained()
+    let slugs = Set(r.report.builds.map(\.slug))
+    #expect(slugs.contains("claimed"))
+    #expect(!slugs.contains("done"))
+    #expect(r.skipped.contains("task/done: already merged into main"))
+}

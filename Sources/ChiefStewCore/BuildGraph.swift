@@ -35,6 +35,27 @@ public struct BuildGraph: Sendable, Equatable {
 
     /// Builds whose `Ready` is `True`, in plan order.
     public var ready: [Build] { builds.filter { $0.status?.condition("Ready")?.status == .true } }
+    /// Backlog builds that aren't live: never ready, listed apart (`chiefstew ready --backlog`).
+    public var backlog: [Build] { builds.filter { $0.spec.lifecycle == .backlog && $0.status?.live != true } }
+
+    /// What `chiefstew ready` says on stderr after the list, for a person reading it: how many
+    /// builds wait in the backlog, and why each build marked next isn't ready. Empty when
+    /// there's nothing to say.
+    public func readyNotes(repoLabel: String? = nil) -> [String] {
+        let prefix = repoLabel.map { "\($0): " } ?? ""
+        var out: [String] = []
+        let stuck = builds.filter { b in
+            b.spec.lifecycle == .next && b.status?.live != true && b.status?.condition("Ready")?.status != .true
+        }
+        if !stuck.isEmpty {
+            out.append("\(prefix)Marked next, but not ready:")
+            for b in stuck.prefix(20) { out.append("  \(b.id) \(b.spec.title): \(b.status?.condition("Ready")?.message ?? "?")") }
+            if stuck.count > 20 { out.append("  …and \(stuck.count - 20) more (chiefstew plan has them all)") }
+        }
+        let n = backlog.count
+        if n > 0 { out.append("\(prefix)\(n) build\(n == 1 ? "" : "s") in the backlog, never ready: chiefstew ready --backlog lists \(n == 1 ? "it" : "them").") }
+        return out
+    }
 
     /// - Parameters:
     ///   - plan: the builds as written; nil when the repo has no plan (live builds only).
@@ -112,6 +133,7 @@ public struct BuildGraph: Sendable, Equatable {
             case .active: return "\(id) is marked in progress"
             case .next: return "\(id) is next"
             case .planned: return "\(id) is planned"
+            case .backlog: return "\(id) is in the backlog"
             case .dropped: return "\(id) was dropped"
             case .done, .folded: return "\(id) is done"
             }
@@ -176,6 +198,8 @@ public struct BuildGraph: Sendable, Equatable {
             } else if l == .active {
                 ready = .init(type: "Ready", status: .false, reason: "Lifecycle",
                     message: "marked in progress in the plan, but status doesn't report it")
+            } else if l == .backlog {
+                ready = .init(type: "Ready", status: .false, reason: "Lifecycle", message: "in the backlog: not yet placed")
             } else if let cycle = inCycle[id] {
                 ready = .init(type: "Ready", status: .false, reason: "Cycle",
                     message: "in a cycle: " + (cycle + [cycle[0]]).joined(separator: " → "))

@@ -248,9 +248,17 @@ public struct WorkflowEngine: Sendable {
     /// As above, then the repo's own record: main's copy of the build's state line matches
     /// `workflow.merged`, and the branch has no commit since main last wrote that line. That
     /// catches a squash merge after main has edited the same lines, which git alone can't.
+    ///
+    /// A branch whose tip is already on main, with no commits of its own, looks merged to git,
+    /// but so does one just started from a commit on main (a claim recorded there, say). When
+    /// the repo records its merges, that record decides: such a branch is merged only if main's
+    /// copy of its state line says so.
     func mergedInto(_ c: Candidate, main: String, upstream: String?) -> String? {
-        if let into = mergedInto(c.ref, main: main, upstream: upstream) { return into }
         let target = upstream ?? main
+        if spec.merged != nil, git.isMerged(c.ref, into: main) || upstream.map({ git.isMerged(c.ref, into: $0) }) == true {
+            return recordedMerged(c, on: target) ? target : nil
+        }
+        if let into = mergedInto(c.ref, main: main, upstream: upstream) { return into }
         return recordedMerged(c, on: target) ? target : nil
     }
 

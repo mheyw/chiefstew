@@ -262,7 +262,7 @@ Status covers builds in flight only. A repo that writes its plan down (a markdow
 ```
 
 - It's data, like `workflow`: nothing runs. The format is in [workflow.md](workflow.md#roadmap-the-plan-around-the-builds), and `chiefstew check` explains what was read, row by row.
-- **Which version of the file:** the one on the branch status judges "merged" against. That's origin's default branch as last fetched when it contains the local one, else the local default branch (origin's default branch name, else `main`, else `master`). It's never whatever is checked out, so uncommitted edits and build branches don't change it. When it comes from origin, it's as fresh as the last fetch, and Chief Stew says so. If there's no default branch, the roadmap reports a problem.
+- **Which version of the file:** the one on the branch status judges "merged" against. That's origin's default branch as last fetched when it contains the local one, else the local default branch (origin's default branch name, else `main`, else `master`). It's never whatever is checked out, so uncommitted edits and build branches don't change it (the CLI's `--worktree` reads the file on disk instead, to preview an edit; from v0.2.21). When it comes from origin, it's as fresh as the last fetch, and Chief Stew says so. If there's no default branch, the roadmap reports a problem.
 - **Joining to status:** rows are joined to status by `num`, compared exactly as status reports it. One row matches every status row with that `num` (one build, several checkouts, §3.3). A build that status reports is shown live from status, whatever the file says about it. The file supplies only what status can't: builds not started, builds finished, what's marked next, and how it's grouped.
 - **Errors stay separate:** a broken or unreadable roadmap is reported on its own and never stops status.
 - **A status command can't supply a roadmap** in v1. A repo using `status` describes its roadmap with this block like any other, and Chief Stew reads the file with git itself.
@@ -295,7 +295,7 @@ With both `plan` and `roadmap`, `plan` is the source of builds (`check` says so)
 | `metadata.labels`, `metadata.annotations` | no | String to string. |
 | `spec.title` | yes | The name shown after the ID. |
 | `spec.summary` | no | One or two lines. |
-| `spec.lifecycle` | no | `planned` (the default), `next`, `active`, `done`, `folded` (merged into another build), `dropped`. An unknown value is read as `planned` and reported. |
+| `spec.lifecycle` | no | `planned` (the default), `next`, `active`, `done`, `folded` (merged into another build), `dropped`, `backlog` (planned but not yet placed: never ready; from v0.2.21). An unknown value is read as `planned` and reported. |
 | `spec.note` | no | Free text as written, e.g. "Merged into 011". |
 | `spec.doneAt` | no | ISO 8601 or `YYYY-MM-DD`. |
 | `spec.group` | no | A display group, ordered by first appearance. |
@@ -344,7 +344,7 @@ Conditions follow KRM: `type`, `status` (`True`, `False` or `Unknown`), a CamelC
 
 | Type | Given for | `True` when |
 |---|---|---|
-| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next`, it's in no cycle (of dependencies and orders), it isn't held, every dependency is satisfied, and every order is kept |
+| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next` (not `backlog`), it's in no cycle (of dependencies and orders), it isn't held, every dependency is satisfied, and every order is kept |
 | `Blocked` | every build | a dependency in this repo isn't satisfied |
 | `NeedsReview` | live builds | a gate is waiting |
 
@@ -355,7 +355,7 @@ The first reason that applies is the one given:
 | 1. `Lifecycle` (`False`): done, folded or dropped | 1. `Lifecycle` (`False`): done, folded or dropped |
 | 2. `Live` (`False`): in progress | 2. `DependencyDropped` (`True`): a dependency was dropped |
 | 3. `StatusUnavailable` (`Unknown`): status couldn't be read, so what's live isn't known | 3. `DependsOn` (`True`): a dependency isn't done |
-| 4. `Lifecycle` (`False`): marked `active` in the plan, but status doesn't report it | 4. `UnknownDependency` (`Unknown`): a dependency isn't in the plan or status |
+| 4. `Lifecycle` (`False`): marked `active` in the plan but status doesn't report it, or `backlog` | 4. `UnknownDependency` (`Unknown`): a dependency isn't in the plan or status |
 | 5. `Cycle` (`False`): it depends on itself through others | 5. `OtherRepo` (`Unknown`): a dependency is in another repo |
 | 6. `Held` (`False`): `spec.hold` says why; the message is `held: ` and its text | 6. `NoDependencies` or `DependenciesDone` (`False`) |
 | 7. `DependsOn` or `DependencyDropped` (`False`), as `Blocked` | |
@@ -368,7 +368,7 @@ The first reason that applies is the one given:
 
 `NeedsReview` is `GateWaiting` (`True`) or `NoGateWaiting` (`False`).
 
-`chiefstew ready` prints the builds whose `Ready` is `True`, in plan order (`--all`: every registered repo). `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
+`chiefstew ready` prints the builds whose `Ready` is `True`, in plan order (`--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready and how many are in the backlog; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
 
 ## 5. Sweep (optional)
 

@@ -43,8 +43,8 @@ extension WorkflowCheck {
         let builds = plan.builds
         var counts: [Lifecycle: Int] = [:]
         for b in builds { counts[b.spec.lifecycle, default: 0] += 1 }
-        let words: [Lifecycle: String] = [.done: "done", .folded: "folded", .dropped: "dropped", .active: "in progress", .next: "next", .planned: "planned"]
-        let breakdown = [Lifecycle.done, .active, .next, .planned, .folded, .dropped]
+        let words: [Lifecycle: String] = [.done: "done", .folded: "folded", .dropped: "dropped", .active: "in progress", .next: "next", .planned: "planned", .backlog: "in the backlog"]
+        let breakdown = [Lifecycle.done, .active, .next, .planned, .backlog, .folded, .dropped]
             .compactMap { s in counts[s].map { "\($0) \(words[s]!)" } }.joined(separator: ", ")
         let links = builds.reduce(0) { $0 + ($1.spec.dependsOn?.count ?? 0) }
         let orders = builds.reduce(0) { $0 + ($1.spec.after?.count ?? 0) }

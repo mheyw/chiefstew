@@ -103,7 +103,7 @@ Every field below says where to read:
 | `lane` | `match` (group `lane`), with an optional `default` | a route name, used by `phases.skip`. Shown on the build only when the file states it; the `default` picks the route but isn't shown. |
 | `parked` | `state`: a regex on the state line | set aside: tagged parked, listed last, and doesn't need you |
 | `closed` | `state`: a regex on the state line | finished but not merged: needs you |
-| `merged` | `state`: a regex on the state line. Not with `folders`; needs `state` | merged, read from the main branch's copy of the build's state line (origin's default if fetched). For a squash merge after which main edits the same lines (a merge record, say), which git can't tie to the branch any more. A branch with a commit after main last wrote that line still counts as in flight. |
+| `merged` | `state`: a regex on the state line. Not with `folders`; needs `state` | merged, read from the main branch's copy of the build's state line (origin's default if fetched). For a squash merge after which main edits the same lines (a merge record, say), which git can't tie to the branch any more. A branch with a commit after main last wrote that line still counts as in flight. It also decides for a branch with no commits of its own (its tip already on main), which git alone can't tell from a merged one: a build just started from a commit on main, such as a claim, is in flight unless main's record says merged (from v0.2.21). |
 | `done` | `state`: a regex on the state line. Only with `folders` | finished: left out of status (a branch is finished when it's merged instead) |
 | `phases` | `list`: `"checkboxes"` (each `- [ ]`/`- [x]` line is a phase), or a regex applied per line with groups `n`, `name`, `done` (`x` or `true` means done), `started`, `doneAt`. Optional `skip: { "lane": "fast", "phases": [2, 3] }`: those phases are skipped on builds of that route. For several routes that skip the same phases, add `lanes`: `{ "lane": "fast", "lanes": ["fast", "tidy"], "phases": [2, 3] }` skips them on each route named in either key. `lanes` is an additive key: keep `lane`, which a copy older than `lanes` still needs and reads alone. | the phase dots. The first unfinished phase is active, or the one with a `started` time if your regex captures `started`. |
 | `gates` | `list`: a regex per line with groups `gate`, `status` (words like waiting/open/pending, or approved/passed/done), `at`; or `"checkboxes"` (unticked means waiting). Optional `phase` (gate → phase number), `artefact` (one path template, or gate → path), and `approve` (a command template using `{gate}`, `{num}`, `{slug}`). | gates. A waiting gate **needs you**, with the artefact to open (a read-only copy from git when the build isn't checked out) and the approve command to copy (Chief Stew never runs it). |
@@ -170,10 +170,11 @@ Use a `"status"` command instead: an argv list for a program that prints contrac
 | `file` | yes | A markdown file, relative to the repo root, read from git (contract §4c says which branch). 256 KB at most; a bigger file is reported, not cut short. |
 | `section` | no | Only read under this heading (§ Finding the text; it matches the start of the heading text, so `Stage 1` also matches `Stage 10`). |
 | `group.match` | no | A regex on heading text, at any level. A table belongs to the closest heading above it that matches, looking only at the headings it sits under (the nearest heading at each higher level). A table with no matching heading above it is skipped. A named group `name` gives the name shown; otherwise the whole heading is used. A regex can have only one group called `name`, so for several kinds of heading, choose them with a lookahead: `^(?=Stage|Pool)(?:Stage \\d+: )?(?<name>[^·]+)`. Without `group`, every table is read as one group. |
+| `group.backlog` | no | A regex on a group's heading text: the group is **backlog**, so its planned rows (by the `planned` rule, or by no rule) are backlog builds. Rows with any other status keep it. Remove the mark from the heading, or change the regex, to open the group. Needs `group.match`. (From v0.2.21.) |
 | `columns` | yes | The header text of the `num` column (required), and of `name` and `status`, matched case-insensitively after trimming. A table is read only if its header has every one of these three named here. `depends`, `after`, `hold` and `summary` are optional per table (§ Plan): a table without them is still read. |
 | `depends.match` | no | A regex on the status text with a named group `ids`, for links the file states in prose (§ Plan). |
 | `depends.section` | no | A heading whose tables only list links (§ Plan). Needs `columns.depends`, `columns.after` or `columns.hold`. |
-| `status` | no | Regexes on the status text: `dropped`, `folded`, `done`, `active`, `next`, `planned`, tried in that order, first match wins. A named group `date` (ISO 8601 or `YYYY-MM-DD`) on `done` dates the row. Text that matches none of them, or an empty cell, means **planned** as well; a `planned` rule says that's meant, so `chiefstew check` lists only status text no rule explains. |
+| `status` | no | Regexes on the status text: `dropped`, `folded`, `done`, `active`, `next`, `backlog`, `planned`, tried in that order, first match wins. `backlog` is from v0.2.21 (§ Plan). A named group `date` (ISO 8601 or `YYYY-MM-DD`) on `done` dates the row. Text that matches none of them, or an empty cell, means **planned** as well; a `planned` rule says that's meant, so `chiefstew check` lists only status text no rule explains. |
 
 Every cell is read as plain text: markdown emphasis, code and links are removed before anything is matched. Headings and tables inside ``` fences are ignored. A row's `num` must look like an ID (letters, digits, `.`, `_`, `-`, starting with a letter or digit). A row whose `num` doesn't (empty, `—`, `TBD`) is kept as **unnumbered**: it's shown in its group, never joined to status and never treated as a duplicate.
 
@@ -188,6 +189,7 @@ Every cell is read as plain text: markdown emphasis, code and links are removed 
 | `folded` | Hidden unless asked for, with its status text as written ("Merged into 011") |
 | `dropped` | Hidden unless asked for |
 | `planned`, or anything else | Planned, in file order within its group, with its status text as written |
+| `backlog` | Like planned, with a fainter marker: in the plan, not yet placed |
 
 Groups show their own heading and counts, e.g. "Stage 2 · Checkout: 1 done, 2 to do". Chief Stew doesn't label a group as complete or under way, never reorders a plan, and never predicts a date. The status text is shown as the file writes it (one line, cut short, the whole of it on hover), because that's where a plan says things like "waits for 012".
 
@@ -217,6 +219,7 @@ A plan says what each build depends on, so Chief Stew can tell what's **ready to
 - `depends.match`: reads links the file already writes in its status text, without editing the file. In the `ids` group, only words containing a digit count as IDs, so `012 and 014` gives `012` and `014`. Prose is fragile; `check` suggests a column when the regex finds IDs that aren't rows.
 - `columns.after`: an **order**, not a dependency: a cell listing the builds a row should start after, though nothing in it needs them (`020`). Read like `columns.depends` (several headers, the leading-ID rule), in row tables and in `depends.section` tables. A build ordered after an unfinished one isn't ready (`Ordered`), but isn't blocked either. An ID that's also a dependency stays a dependency, and a row's own ID is ignored. (From v0.2.18.)
 - `columns.hold`: a **hold**, for a build that shouldn't start yet for a reason that isn't another build: `waits for the provider's sandbox`, `a teammate's`. Any text in the cell holds the build and is shown as the reason; a blank cell, or one with only `—` or `-`, doesn't. It can name several headers, and it's read in row tables and in `depends.section` tables (a row's own hold comes first, then the links tables', joined with `; `). A held build isn't ready (`Held`), but isn't blocked; clear the cell when the reason is gone. (From v0.2.19.)
+- **Backlog**: builds that are planned but not yet placed. They're never ready and aren't blocked either; `chiefstew ready` counts them, and `chiefstew ready --backlog` lists them, so they can be triaged in bulk. Mark a whole group with `group.backlog` (a milestone stays backlog until it's opened), single rows with a `backlog` status rule, or a plan file's build with `"lifecycle": "backlog"`. (From v0.2.21.)
 - `columns.summary`: a cell with a line or two about the build.
 
 **2. A plan file**, for a repo without a roadmap, or whose plan should be data: `docs/plan.jsonl`, one `Build` per line, committed on the default branch.
@@ -241,8 +244,11 @@ With `plan` set, it's the source of builds even if there's a `roadmap` too. Chec
 ```sh
 chiefstew check    # the Plan section: every build and its links; lines not read; unknown IDs; cycles
 chiefstew plan     # every build with its computed status and conditions (contract § 4d)
-chiefstew ready    # only the builds that can start now
+chiefstew ready    # only the builds that can start now; on stderr, why each next build isn't, and the backlog's size
+chiefstew ready --backlog   # the backlog's builds
 ```
+
+Add `--worktree` to `check`, `plan` or `ready` to read the roadmap or plan file as it is on disk, uncommitted, instead of from the default branch: preview an edit before committing it. (From v0.2.21.)
 
 `check` lists every line it couldn't read and why, IDs in `dependsOn` that aren't builds, links to other repos (not followed yet), and cycles; any of the first three, or a cycle, fails it.
 

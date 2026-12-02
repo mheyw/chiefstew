@@ -854,3 +854,98 @@ private func ordered(_ id: String, _ lifecycle: Lifecycle = .planned, deps: [Str
     #expect(r.text.contains("015 Coupons · planned  held: waits for the sandbox"))
     #expect(r.summary.hasSuffix("plan 5 builds, 3 links, 1 held"))
 }
+
+// MARK: - Backlog
+
+@Test func aBacklogBuildIsNeverReadyAndListedApart() throws {
+    let p = PlanParser.jsonl([
+        line("010", "Base", #","lifecycle":"done""#),
+        line("012", "Payments", #","lifecycle":"backlog""#),
+        line("013", "Refunds", #","lifecycle":"next","dependsOn":["012"]"#),
+        line("014", "Coupons", #","lifecycle":"next","after":["012"]"#),
+        line("015", "Invoices", #","lifecycle":"backlog""#),
+        line("016", "Wallets", #","lifecycle":"next","hold":"waits for the sandbox""#),
+        line("017", "Receipts"),
+    ].joined(separator: "\n"))
+    #expect(p.warnings.isEmpty)
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([try row("015")]))
+    #expect(ready(g, "012") == Condition(type: "Ready", status: .false, reason: "Lifecycle", message: "in the backlog: not yet placed"))
+    #expect(g.build("012")?.status?.condition("Blocked")?.status == .false)
+    // Waiting on a backlog build: blocked, or ordered, like any unfinished build.
+    #expect(ready(g, "013")?.message == "waits for 012")
+    #expect(ready(g, "014")?.reason == "Ordered")
+    // A live backlog build is in progress, so it isn't in the backlog list.
+    #expect(ready(g, "015")?.reason == "Live")
+    #expect(g.backlog.map(\.id) == ["012"])
+    #expect(g.ready.map(\.id) == ["017"])
+    #expect(g.readyNotes() == [
+        "Marked next, but not ready:",
+        "  013 Refunds: waits for 012",
+        "  014 Coupons: ordered after 012: 012 is in the backlog",
+        "  016 Wallets: held: waits for the sandbox",
+        "1 build in the backlog, never ready: chiefstew ready --backlog lists it.",
+    ])
+}
+
+@Test func roadmapBacklogByStatusRuleAndByGroup() throws {
+    let text = """
+        ## Stage 1: Checkout
+
+        | #   | Build | Status       |
+        | --- | ----- | ------------ |
+        | 011 | a     | Planned      |
+        | 012 | b     | Someday      |
+
+        ## Stage 2: Loyalty (backlog)
+
+        | #   | Build | Status       |
+        | --- | ----- | ------------ |
+        | 020 | c     | Planned      |
+        | 021 | d     | Next         |
+        | 022 | e     | an idea      |
+        | 023 | f     | Done         |
+        """
+    let json: [String: Any] = [
+        "file": "r.md", "group": ["match": "^Stage \\d+: (?<name>[^(]+?)(?: \\(|$)", "backlog": "\\(backlog\\)$"],
+        "columns": ["num": "#", "name": "Build", "status": "Status"],
+        "status": ["done": "^Done", "next": "^Next", "backlog": "^Someday", "planned": "^Planned"],
+    ]
+    let spec = try RoadmapSpec.parse(json).get()
+    let r = RoadmapParser.parse(text, spec)
+    #expect(r.groups.map(\.name) == ["Checkout", "Loyalty"])
+    let status = Dictionary(r.rows.compactMap { x in x.num.map { ($0, x.status) } }, uniquingKeysWith: { a, _ in a })
+    // A status rule, in any group; in a backlog group, planned rows (by rule or by none) only.
+    #expect(status == ["011": .planned, "012": .backlog, "020": .backlog, "021": .next, "022": .backlog, "023": .done])
+    let lifecycles = PlanParser.builds(from: r).builds.map(\.spec.lifecycle)
+    #expect(lifecycles == [.planned, .backlog, .backlog, .next, .backlog, .done])
+
+    guard case .failure(let e) = RoadmapSpec.parse(json.merging(["group": ["match": "^Stage", "backlog": "("]]) { _, new in new }) else {
+        Issue.record("expected a problem"); return
+    }
+    #expect(e.list.map(\.path) == ["roadmap.group.backlog"])
+}
+
+// MARK: - --worktree
+
+@Test func worktreeReadsUncommittedEdits() throws {
+    let repo = try planRepo(planText)
+    try write(repo, "docs/plan.jsonl", planText + line("015", "Coupons", #","lifecycle":"backlog""#) + "\n")
+    // The default branch, as always…
+    #expect(try PlanReader.readFile(repo: repo.path, file: "docs/plan.jsonl").get().builds.count == 4)
+    // …or the working tree, with no revision annotations: it isn't one.
+    let p = try PlanReader.readFile(repo: repo.path, file: "docs/plan.jsonl", worktree: true).get()
+    #expect(p.builds.count == 5 && p.ref == RoadmapReader.worktreeRef && !p.blob.isEmpty)
+    #expect(p.annotations == nil)
+    #expect(WorkflowCheck.run(repo: repo.path, worktree: true).text.contains("docs/plan.jsonl on the working tree"))
+    #expect(WorkflowCheck.run(repo: repo.path, worktree: true).text.contains("1 in the backlog"))
+    #expect(!WorkflowCheck.run(repo: repo.path).text.contains("backlog"))
+
+    // A roadmap too.
+    try write(repo, "docs/roadmap.md", "| # | Build | Status |\n| - | - | - |\n| 011 | a | Done |\n")
+    var spec = try RoadmapSpec.parse(["file": "docs/roadmap.md", "columns": ["num": "#", "name": "Build", "status": "Status"]]).get()
+    // Not committed, so not on main…
+    guard case .failure = RoadmapReader.read(repo: repo.path, spec: spec) else { Issue.record("expected a problem"); return }
+    spec.fromWorktree = true
+    let r = try RoadmapReader.read(repo: repo.path, spec: spec).get()
+    #expect(r.rows.map(\.num) == ["011"] && r.ref == RoadmapReader.worktreeRef)
+}

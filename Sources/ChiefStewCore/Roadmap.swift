@@ -9,9 +9,11 @@ import Foundation
 /// `chiefstew check` doesn't list it as unexplained.
 public enum RowStatus: String, Sendable, Equatable, CaseIterable, Codable {
     case dropped, folded, done, active, next, planned
+    /// Planned but not yet placed: from a `backlog` rule, or a planned row in a backlog group.
+    case backlog
 
     /// The rules a description can give, in the order they're tried.
-    static let ruled: [RowStatus] = [.dropped, .folded, .done, .active, .next, .planned]
+    static let ruled: [RowStatus] = [.dropped, .folded, .done, .active, .next, .backlog, .planned]
 }
 
 /// The top-level `"roadmap"` of `.chiefstew.json`.
@@ -37,6 +39,9 @@ public struct RoadmapSpec: Sendable, Equatable {
     public var section: String?
     /// A regex on heading text: a table belongs to the closest heading above it that matches.
     public var groupMatch: String?
+    /// `group.backlog`: a regex on a group's heading text. Its planned rows are backlog: a
+    /// milestone stays backlog until its heading no longer matches.
+    public var groupBacklog: String?
     public var columns: Columns
     public var status: [RowStatus: String] = [:]
     /// `depends.match`: a regex on the status text with a named group `ids`, for links the file
@@ -47,6 +52,9 @@ public struct RoadmapSpec: Sendable, Equatable {
     public var dependsSection: String?
     /// Keys this copy doesn't know: ignored, and reported by `chiefstew check`.
     public var warnings: [WorkflowSpec.Problem] = []
+    /// Read the file from the working tree, not the default branch: the CLI's `--worktree`, to
+    /// preview an edit before it's committed. Never set from `.chiefstew.json`.
+    public var fromWorktree = false
 
     public init(file: String, columns: Columns) {
         self.file = file
@@ -122,9 +130,10 @@ public struct RoadmapSpec: Sendable, Equatable {
         }
         if let g = o["group"] {
             if let g = g as? [String: Any] {
-                unknown(g, ["match"], "roadmap.group")
+                unknown(g, ["match", "backlog"], "roadmap.group")
                 spec.groupMatch = regex(g["match"], "roadmap.group.match")
                 if g["match"] == nil { fail("roadmap.group.match", "required: a regular expression on heading text") }
+                spec.groupBacklog = regex(g["backlog"], "roadmap.group.backlog")
             } else {
                 fail("roadmap.group", "must be an object, e.g. { \"match\": \"^Stage \\\\d\" }")
             }
@@ -278,6 +287,7 @@ public enum RoadmapParser {
             range = r
         }
         let groupRe = spec.groupMatch.flatMap { try? NSRegularExpression(pattern: $0) }
+        let backlogRe = spec.groupBacklog.flatMap { try? NSRegularExpression(pattern: $0) }
         let dependsRe = spec.dependsMatch.flatMap { try? NSRegularExpression(pattern: $0) }
         let linkRange = spec.dependsSection.flatMap { sectionRange(lines, $0) }
         if let linkRange { readLinks(lines, linkRange, spec, into: &roadmap) }
@@ -338,10 +348,10 @@ public enum RoadmapParser {
                 continue
             }
             // Its group: the closest heading above it that matches.
-            var group = (name: "", line: 0)
+            var group = (name: "", line: 0, heading: "")
             if let groupRe {
-                guard let found = stack.reversed().lazy.compactMap({ h -> (name: String, line: Int)? in
-                    groupName(plain(h.text), groupRe).map { ($0, h.line) }
+                guard let found = stack.reversed().lazy.compactMap({ h -> (name: String, line: Int, heading: String)? in
+                    groupName(plain(h.text), groupRe).map { ($0, h.line, plain(h.text)) }
                 }).first else {
                     roadmap.skipped.append(.init(line: tableLine, reason: "\(under): no heading above it matches group.match"))
                     continue
@@ -387,6 +397,8 @@ public enum RoadmapParser {
                     }
                     break
                 }
+                // A backlog group's planned rows (by rule, or by no rule) are backlog.
+                if status == .planned, let backlogRe, matches(backlogRe, group.heading) { status = .backlog }
                 var row = Roadmap.Row(num: num, name: cell(nameCol), status: status, text: text, date: date, line: n)
                 row.summary = cell(summaryCol)
                 if let dependsCol, cells.indices.contains(dependsCol) { row.dependsText = cells[dependsCol] }
@@ -674,7 +686,36 @@ public enum RoadmapReader {
     /// When the clone last fetched: how fresh a roadmap read from origin is.
     public static func fetchedAt(repo: String) -> Date? { GitReader(repo: PathMatch.normalize(repo)).fetchedAt() }
 
+    /// The ref shown for a file read with `--worktree`.
+    public static let worktreeRef = "the working tree"
+
+    /// A file as it is on disk (`--worktree`): its text, the blob ID git would give it, and its size.
+    static func worktreeText(repo: String, file: String) -> Result<(text: String, blob: String, bytes: Int), RoadmapProblem> {
+        let path = (PathMatch.normalize(repo) as NSString).appendingPathComponent(file)
+        guard let data = FileManager.default.contents(atPath: path) else {
+            return .failure(.init(message: "\(file) isn't in the working tree", hint: "Check the path in .chiefstew.json."))
+        }
+        guard data.count <= WorkflowEngine.maxFile else {
+            return .failure(.init(
+                message: "\(file) is \(data.count / 1024) KB; the limit is \(WorkflowEngine.maxFile / 1024) KB",
+                hint: "Split the file, or point roadmap.section at the part with the plan."))
+        }
+        let blob = GitReader(repo: PathMatch.normalize(repo)).run(["hash-object", "--", file])?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        return .success((String(decoding: data, as: UTF8.self), blob, data.count))
+    }
+
     public static func read(repo: String, spec: RoadmapSpec) -> Result<Roadmap, RoadmapProblem> {
+        if spec.fromWorktree {
+            return worktreeText(repo: repo, file: spec.file).map { t in
+                var roadmap = RoadmapParser.parse(t.text, spec)
+                roadmap.file = spec.file
+                roadmap.ref = worktreeRef
+                roadmap.blob = t.blob
+                roadmap.bytes = t.bytes
+                return roadmap
+            }
+        }
         let git = GitReader(repo: PathMatch.normalize(repo))
         guard let (ref, fromOrigin) = ref(git) else {
             return .failure(.init(

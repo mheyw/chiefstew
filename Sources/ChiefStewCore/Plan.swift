@@ -88,7 +88,7 @@ public struct Plan: Sendable, Equatable {
 
     /// The revision a file plan was read at, as `metadata.annotations` (contract § 4d).
     public var annotations: [String: String]? {
-        guard case .file = source, !blob.isEmpty else { return nil }
+        guard case .file = source, !blob.isEmpty, ref != RoadmapReader.worktreeRef else { return nil }
         return ["chiefstew/ref": ref, "chiefstew/commit": commit, "chiefstew/blob": blob]
     }
 
@@ -174,7 +174,7 @@ public enum PlanReader {
     public static func read(repo: String, config: RepoConfig, client: StatusClient) -> Result<Plan, RoadmapProblem>? {
         if let p = config.planProblem { return .failure(.init(message: p, hint: "Fix \"plan\" in .chiefstew.json (docs/workflow.md § Plan).")) }
         switch config.plan {
-        case .file(let file)?: return readFile(repo: repo, file: file)
+        case .file(let file)?: return readFile(repo: repo, file: file, worktree: config.fromWorktree)
         case .command(let argv)?: return runCommand(repo: repo, argv: argv, client: client)
         case nil: break
         }
@@ -184,7 +184,17 @@ public enum PlanReader {
     }
 
     /// A plan file, read from git on the roadmap's branch (contract § 4c), 256 KB at most.
-    public static func readFile(repo: String, file: String) -> Result<Plan, RoadmapProblem> {
+    public static func readFile(repo: String, file: String, worktree: Bool = false) -> Result<Plan, RoadmapProblem> {
+        if worktree {
+            return RoadmapReader.worktreeText(repo: repo, file: file).map { t in
+                var plan = PlanParser.jsonl(t.text)
+                plan.source = .file(file)
+                plan.ref = RoadmapReader.worktreeRef
+                plan.blob = t.blob
+                plan.bytes = t.bytes
+                return plan
+            }
+        }
         let git = GitReader(repo: PathMatch.normalize(repo))
         guard let (ref, fromOrigin) = RoadmapReader.ref(git) else {
             return .failure(.init(

@@ -494,6 +494,7 @@ struct PlanRow: View {
             case .next: Circle().strokeBorder(Color.accentColor, lineWidth: 1.5)
             case .folded, .dropped: Circle().strokeBorder(Palette.dot.opacity(0.5), style: StrokeStyle(lineWidth: 1, dash: [2]))
             case .planned: Circle().strokeBorder(Palette.dot, lineWidth: 1.2)
+            case .backlog: Circle().strokeBorder(Palette.dot.opacity(0.5), lineWidth: 1)
             }
         }
     }
