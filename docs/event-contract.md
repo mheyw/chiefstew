@@ -395,7 +395,7 @@ A repo can say what a build must have, beyond its links, before it's `Ready`: `"
 
 `NeedsReview` is `GateWaiting` (`True`) or `NoGateWaiting` (`False`).
 
-`chiefstew ready` prints the builds whose `Ready` is `True` that are unclaimed or yours, by `spec.rank` (lower first, the unranked last; from v0.2.23), then in plan order, so equal ranks keep the plan's order (`--everyone`: every ready build, from v0.2.22; `--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready, which ready builds have no rank (once any build has one), how many are in the backlog, and how many ready builds others have claimed; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
+`chiefstew ready` prints the builds whose `Ready` is `True` that are unclaimed or yours, by `spec.rank` (lower first, the unranked last; from v0.2.23), then in plan order, so equal ranks keep the plan's order (`--everyone`: every ready build, from v0.2.22; `--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready, which unclaimed ready builds have no rank (once any build has one; claimed ones are left out from v0.2.24), how many are in the backlog, and how many ready builds others have claimed; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
 
 #### Claims
 
@@ -404,7 +404,7 @@ A repo can say what a build must have, beyond its links, before it's `Ready`: `"
 A claim comes from one of three places, in the order they win:
 
 1. A **claims source** of its own (below), since claims change faster than the plan. It wins for every build it names, even to say nobody has it.
-2. The plan: `spec.claimedBy`, or a roadmap's `columns.claimedBy`. `check` lists where it and the claims source disagree.
+2. The plan: `spec.claimedBy`, or a roadmap's `columns.claimedBy` (dated by `columns.claimedAt`, from v0.2.24). `check` lists where it and the claims source disagree.
 3. The **branch**: status `claimedBy` and `claimedAt` (§4b). The built-in engine gives `claimedBy` once a branch has a commit of its own, with no setup. A branch with nothing of its own yet is in the `claimed` stage, but names no one unless the repo commits claims and says how to recognise one (`workflow.claimCommit`), or a claims source, the plan or a status command names someone.
 
 Like an issue tracker's reporter and assignee, who created a build and who has it are different things. A file that allocates IDs (who took each number) records the first, so it isn't a claims source.

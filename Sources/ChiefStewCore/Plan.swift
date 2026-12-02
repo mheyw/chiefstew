@@ -151,7 +151,8 @@ public enum PlanParser {
                     doneAt: row.date.map(day.string(from:)), group: group.name.isEmpty ? nil : group.name,
                     dependsOn: deps.isEmpty ? nil : deps, after: after.isEmpty ? nil : after,
                     hold: Build.holdReason([row.hold, roadmap.holds[num] ?? ""].filter { !$0.isEmpty }.joined(separator: "; ")),
-                    claimedBy: row.claimedBy.isEmpty ? roadmap.claimedBy[num] : row.claimedBy)
+                    claimedBy: row.claimedBy.isEmpty ? roadmap.claimedBy[num] : row.claimedBy,
+                    claimedAt: row.claimedAt ?? roadmap.claimedAt[num])
                 spec.rank = row.rank ?? roadmap.ranks[num]
                 plan.lines[num] = row.line
                 plan.builds.append(Build(num, spec, labels: row.labels.isEmpty ? nil : row.labels))

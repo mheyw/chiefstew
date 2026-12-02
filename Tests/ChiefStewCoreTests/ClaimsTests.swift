@@ -256,6 +256,34 @@ private func claimsRepo(_ claims: String, file: String = "docs/claims.jsonl", wo
     #expect(by == ["kai", "ana", "lee"])
 }
 
+@Test func aRoadmapClaimedAtColumnDatesTheClaim() throws {
+    let text = """
+        ## Order of work
+
+        | #   | Claimed by | Claimed on |
+        | --- | ---------- | ---------- |
+        | 013 | ana        | 2026-11-02 |
+
+        ## Stage 2
+
+        | #   | Build | Status  | Claimed by | Claimed on       |
+        | --- | ----- | ------- | ---------- | ---------------- |
+        | 012 | b     | Planned | kai        | since 2026-11-20 |
+        | 013 | c     | Planned |            |                  |
+        | 014 | d     | Planned | lee        | soon             |
+        """
+    let json: [String: Any] = [
+        "file": "r.md",
+        "columns": ["num": "#", "name": "Build", "status": "Status", "claimedBy": "Claimed by", "claimedAt": "Claimed on"],
+        "status": ["planned": "^Planned"], "depends": ["section": "Order of work"],
+    ]
+    let r = RoadmapParser.parse(text, try RoadmapSpec.parse(json).get())
+    let builds = PlanParser.builds(from: r).builds
+    // The cell's first date; none, no date. A blank row cell falls back to the links tables.
+    #expect(builds.map(\.spec.claimedAt) == ["2026-11-20", "2026-11-02", nil])
+    #expect(builds.map(\.spec.claimedBy) == ["kai", "ana", "lee"])
+}
+
 // MARK: - The graph
 
 private func claimsGraph(me: Identity? = sam, rows: [BuildRow] = []) throws -> BuildGraph {
@@ -667,7 +695,14 @@ private func claimsGraph(me: Identity? = sam, rows: [BuildRow] = []) throws -> B
     #expect(g.ready(everyone: false).map(\.id) == ["013", "012", "014", "011", "016"])
     // Grouped first (yours, unclaimed, each person), then by rank.
     #expect(g.ready(everyone: true).map(\.id) == ["016", "013", "012", "014", "011", "015"])
-    #expect(g.readyNotes().contains("2 ready builds have no rank, so they're listed last: 011, 016."))
+    // Rank is for choosing: a claimed build (016, mine) has been chosen, so it isn't untriaged.
+    #expect(g.untriaged.map(\.id) == ["011"])
+    #expect(g.readyNotes().contains("1 unclaimed ready build has no rank, so it's listed last: 011."))
+    // The grouping on stderr follows the same order.
+    #expect(g.claimNotes(everyone: true, me: sam).prefix(2) == [
+        "Yours (1): 016 Refunds",
+        "Unclaimed (4): 013 Saved cards, 012 Checkout flow, 014 Gift wrap, 011 Search",
+    ])
 }
 
 @Test func noRankAnywhereSaysNothingAndKeepsPlanOrder() {
@@ -714,6 +749,6 @@ private func claimsGraph(me: Identity? = sam, rows: [BuildRow] = []) throws -> B
     try write(repo, "docs/plan.jsonl", [line("012", "Checkout flow", #","rank":1"#), line("013", "Saved cards")].joined(separator: "\n") + "\n")
     try commit(repo, "rank")
     let text = WorkflowCheck.run(repo: repo.path).text
-    #expect(text.contains("Rank: 1 build ranked; 1 ready build without one (untriaged)"))
+    #expect(text.contains("Rank: 1 build ranked; 1 unclaimed ready build without one (untriaged)"))
     #expect(text.contains("· 013 Saved cards"))
 }

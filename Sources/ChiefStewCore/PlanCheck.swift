@@ -116,7 +116,8 @@ extension WorkflowCheck {
             lines.append("  Links tables (\"\(section)\"): \(r.linkRows) row\(r.linkRows == 1 ? "" : "s") read, links for \(linked.count) ID\(linked.count == 1 ? "" : "s")")
             let ids = Set(builds.map(\.id))
             let orphans = linked.filter { !ids.contains($0) }.sorted { (r.linkLines[$0] ?? 0) < (r.linkLines[$1] ?? 0) }
-            list("Links for IDs that aren't builds in the roadmap (ignored)", orphans.map { id in
+            // These fail check, so say so: read as "ignored" they looked harmless.
+            list("✗ Links for IDs that aren't builds in the roadmap (add their rows, or remove the links)", orphans.map { id in
                 var s = "line \(r.linkLines[id] ?? 0) \(id)"
                 if let d = r.links[id], !d.isEmpty { s += " ← \(d.joined(separator: ", "))" }
                 if let a = r.afterLinks[id], !a.isEmpty { s += " after \(a.joined(separator: ", "))" }
@@ -138,8 +139,8 @@ extension WorkflowCheck {
         }
         if ranked > 0 {
             lines.append("")
-            let unranked = graph.ready.filter { $0.spec.rank == nil }
-            lines.append("  Rank: \(ranked) build\(ranked == 1 ? "" : "s") ranked; \(unranked.isEmpty ? "every ready build has one" : "\(unranked.count) ready build\(unranked.count == 1 ? "" : "s") without one (untriaged)")")
+            let unranked = graph.untriaged
+            lines.append("  Rank: \(ranked) build\(ranked == 1 ? "" : "s") ranked; \(unranked.isEmpty ? "every unclaimed ready build has one" : "\(unranked.count) unclaimed ready build\(unranked.count == 1 ? "" : "s") without one (untriaged)")")
             if !unranked.isEmpty {
                 lines.append("    · " + unranked.prefix(20).map { "\($0.id) \($0.spec.title)" }.joined(separator: ", ") + (unranked.count > 20 ? ", …" : ""))
             }

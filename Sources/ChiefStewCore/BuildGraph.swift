@@ -120,8 +120,10 @@ public struct BuildGraph: Sendable, Equatable {
                 let shown = list.prefix(10).map { "\($0.id) \($0.spec.title)" }.joined(separator: ", ")
                 out.append("\(prefix)\(title) (\(list.count)): \(shown)\(list.count > 10 ? ", …" : "")")
             }
-            line("Yours", ready.filter { $0.status?.claim?.mine == true })
-            line("Unclaimed", ready.filter { $0.status?.claim == nil })
+            // In the order `ready --everyone` prints: by rank within each group.
+            let ranked = ready(everyone: true)
+            line("Yours", ranked.filter { $0.status?.claim?.mine == true })
+            line("Unclaimed", ranked.filter { $0.status?.claim == nil })
             for p in people { line(p.name, p.builds) }
         } else if !people.isEmpty {
             let n = people.reduce(0) { $0 + $1.builds.count }
@@ -137,6 +139,13 @@ public struct BuildGraph: Sendable, Equatable {
             .sorted { ($0.since ?? now) < ($1.since ?? now) }
     }
 
+    /// Once a repo ranks anything, the ready builds nobody has claimed that have no rank: rank
+    /// is for choosing, and a claimed build has been chosen.
+    public var untriaged: [Build] {
+        guard builds.contains(where: { $0.spec.rank != nil }) else { return [] }
+        return ready.filter { $0.spec.rank == nil && $0.status?.claim == nil }
+    }
+
     public func readyNotes(repoLabel: String? = nil) -> [String] {
         let prefix = repoLabel.map { "\($0): " } ?? ""
         var out: [String] = []
@@ -148,13 +157,10 @@ public struct BuildGraph: Sendable, Equatable {
             for b in stuck.prefix(20) { out.append("  \(b.id) \(b.spec.title): \(b.status?.condition("Ready")?.message ?? "?")") }
             if stuck.count > 20 { out.append("  …and \(stuck.count - 20) more (chiefstew plan has them all)") }
         }
-        // Only once a repo ranks anything: then an unranked ready build is untriaged.
-        if builds.contains(where: { $0.spec.rank != nil }) {
-            let unranked = ready.filter { $0.spec.rank == nil }
-            if !unranked.isEmpty {
-                let shown = unranked.prefix(10).map(\.id).joined(separator: ", ")
-                out.append("\(prefix)\(unranked.count) ready build\(unranked.count == 1 ? " has" : "s have") no rank, so \(unranked.count == 1 ? "it's" : "they're") listed last: \(shown)\(unranked.count > 10 ? ", …" : "").")
-            }
+        let unranked = untriaged
+        if !unranked.isEmpty {
+            let shown = unranked.prefix(10).map(\.id).joined(separator: ", ")
+            out.append("\(prefix)\(unranked.count) unclaimed ready build\(unranked.count == 1 ? " has" : "s have") no rank, so \(unranked.count == 1 ? "it's" : "they're") listed last: \(shown)\(unranked.count > 10 ? ", …" : "").")
         }
         let n = backlog.count
         if n > 0 { out.append("\(prefix)\(n) build\(n == 1 ? "" : "s") in the backlog, never ready: chiefstew ready --backlog lists \(n == 1 ? "it" : "them").") }

@@ -36,6 +36,9 @@ public struct RoadmapSpec: Sendable, Equatable {
         /// The header of a cell naming who has claimed the row's build. Blank or `—` is nobody.
         /// Optional per table.
         public var claimedBy: [String]?
+        /// The header of a cell with the date a row's build was claimed: its first `YYYY-MM-DD`.
+        /// Optional per table; read with `claimedBy`, so a claim can be aged.
+        public var claimedAt: [String]?
         /// Label → header: cells copied into each row's build as `metadata.labels`, so a
         /// roadmap can meet a definition of ready (`"size": "Size"`). Row tables only.
         public var labels: [String: String]?
@@ -104,7 +107,7 @@ public struct RoadmapSpec: Sendable, Equatable {
 
         var columns = Columns(num: "")
         if let c = o["columns"] as? [String: Any] {
-            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold", "claimedBy", "labels", "rank"], "roadmap.columns")
+            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold", "claimedBy", "claimedAt", "labels", "rank"], "roadmap.columns")
             if let num = c["num"] as? String, !num.trimmingCharacters(in: .whitespaces).isEmpty {
                 columns.num = num
             } else {
@@ -130,6 +133,7 @@ public struct RoadmapSpec: Sendable, Equatable {
             columns.after = headers("after")
             columns.hold = headers("hold")
             columns.claimedBy = headers("claimedBy")
+            columns.claimedAt = headers("claimedAt")
             columns.rank = headers("rank")
             if let v = c["labels"] {
                 if let d = v as? [String: String], !d.isEmpty, d.values.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
@@ -221,6 +225,8 @@ public struct Roadmap: Sendable, Equatable {
         public var hold: String = ""
         /// From `columns.claimedBy`, as plain text: who has the build. Empty when nobody.
         public var claimedBy: String = ""
+        /// From `columns.claimedAt`: the cell's first date, `YYYY-MM-DD`.
+        public var claimedAt: String?
         /// From `columns.labels`: non-blank cells, by label.
         public var labels: [String: String] = [:]
         /// From `columns.rank`: the cell's first number.
@@ -266,6 +272,8 @@ public struct Roadmap: Sendable, Equatable {
     public var holds: [String: String] = [:]
     /// Claims from the links tables' `columns.claimedBy` cells; a row's own cell wins.
     public var claimedBy: [String: String] = [:]
+    /// Claim dates from the links tables' `columns.claimedAt` cells; a row's own cell wins.
+    public var claimedAt: [String: String] = [:]
     /// Ranks from the links tables' `columns.rank` cells; a row's own cell wins.
     public var ranks: [String: Double] = [:]
     public var linkLines: [String: Int] = [:]
@@ -405,6 +413,7 @@ public enum RoadmapParser {
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
             let holdCol = spec.columns.hold?.lazy.compactMap(index).first
             let claimedCol = spec.columns.claimedBy?.lazy.compactMap(index).first
+            let claimedAtCol = spec.columns.claimedAt?.lazy.compactMap(index).first
             let labelCols = (spec.columns.labels ?? [:]).compactMapValues(index)
             let rankCol = spec.columns.rank?.lazy.compactMap(index).first
 
@@ -437,6 +446,7 @@ public enum RoadmapParser {
                 if let afterCol, cells.indices.contains(afterCol) { row.afterText = cells[afterCol] }
                 row.hold = Build.holdReason(cell(holdCol)) ?? ""
                 row.claimedBy = Build.holdReason(cell(claimedCol)) ?? ""
+                row.claimedAt = day(cell(claimedAtCol))
                 for (label, col) in labelCols { if let v = Build.holdReason(cell(col)) { row.labels[label] = v } }
                 row.rank = rankNumber(cell(rankCol))
                 if let num {
@@ -500,6 +510,7 @@ public enum RoadmapParser {
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
             let holdCol = spec.columns.hold?.lazy.compactMap(index).first
             let claimedCol = spec.columns.claimedBy?.lazy.compactMap(index).first
+            let claimedAtCol = spec.columns.claimedAt?.lazy.compactMap(index).first
             let rankCol = spec.columns.rank?.lazy.compactMap(index).first
             var j = i + 2
             while j < range.upperBound {
@@ -511,7 +522,8 @@ public enum RoadmapParser {
                 let hold = holdCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
                 let claimed = claimedCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
                 let rank = rankCol.flatMap { c.indices.contains($0) ? rankNumber(plain(c[$0])) : nil }
-                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil || claimed != nil || rank != nil {
+                let claimedAt = claimedAtCol.flatMap { c.indices.contains($0) ? day(plain(c[$0])) : nil }
+                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil || claimed != nil || claimedAt != nil || rank != nil {
                     let num = plain(c[numCol])
                     if matches(idPattern, num) {
                         roadmap.linkRows += 1
@@ -520,6 +532,7 @@ public enum RoadmapParser {
                         if let hold { roadmap.holds[num] = roadmap.holds[num].map { "\($0); \(hold)" } ?? hold }
                         if let claimed, roadmap.claimedBy[num] == nil { roadmap.claimedBy[num] = claimed }
                         if let rank, roadmap.ranks[num] == nil { roadmap.ranks[num] = rank }
+                        if let claimedAt, roadmap.claimedAt[num] == nil { roadmap.claimedAt[num] = claimedAt }
                         if roadmap.linkLines[num] == nil { roadmap.linkLines[num] = j + 1 }
                     }
                 }
@@ -530,6 +543,13 @@ public enum RoadmapParser {
     }
 
     static let number = try! NSRegularExpression(pattern: #"\d+(?:\.\d+)?"#)
+    static let isoDay = try! NSRegularExpression(pattern: #"\b\d{4}-\d{2}-\d{2}\b"#)
+
+    /// A cell's first date (`2026-11-03`, `since 2026-11-03`); nil when it has none.
+    static func day(_ cell: String) -> String? {
+        isoDay.firstMatch(in: cell, range: NSRange(cell.startIndex..., in: cell))
+            .flatMap { Range($0.range, in: cell) }.map { String(cell[$0]) }
+    }
 
     /// A rank cell's first number (`2`, `P1`, `1.5`); nil when it has none.
     static func rankNumber(_ cell: String) -> Double? {

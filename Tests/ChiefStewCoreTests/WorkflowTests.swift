@@ -753,3 +753,43 @@ private func commit(_ dir: URL, _ message: String, at date: String) throws {
     #expect(!slugs.contains("done"))
     #expect(r.skipped.contains("task/done: already merged into main"))
 }
+
+/// An origin-only branch with no commits for a month is skipped as abandoned, but one that is
+/// only a claim (its tip the repo's claim commit) is an old claim: it stays, so `check` can say
+/// it's stale instead of it vanishing.
+@Test func anOldClaimOnOriginStaysSoItCanGoStale() throws {
+    let (repo, _) = try sampleRepo()
+    let origin = repo.deletingLastPathComponent().appendingPathComponent("origin.git")
+    try run(repo.deletingLastPathComponent(), "init", "-q", "--bare", origin.path)
+    try run(repo, "remote", "add", "origin", origin.path)
+    // 012 is claimed on main long ago, and its branch cut there.
+    try write(repo, "work/012-checkout/state.md", "Claimed\n")
+    try run(repo, "add", ".")
+    try commit(repo, "claim 012 checkout", at: "2025-01-01T10:00:00Z")
+    try run(repo, "branch", "-q", "task/012-checkout", "main")
+    // 013 had work of its own, just as long ago.
+    try run(repo, "checkout", "-q", "-b", "task/013-coupons", "main")
+    try write(repo, "coupons.txt", "x")
+    try run(repo, "add", ".")
+    try commit(repo, "coupons", at: "2025-01-02T10:00:00Z")
+    try run(repo, "checkout", "-q", "main")
+    try run(repo, "push", "-q", "origin", "main", "task/012-checkout", "task/013-coupons")
+    try run(repo, "remote", "set-head", "origin", "main")
+    try run(repo, "branch", "-q", "-D", "task/012-checkout", "task/013-coupons")
+
+    var json: [String: Any] = [
+        "builds": ["from": "branches", "branch": "task/{num}-{slug}", "folder": "work/{num}-{slug}"],
+        "state": ["file": "state.md"], "merged": ["state": "merged \\w+$"],
+    ]
+    let before = WorkflowEngine(repo: repo.path, spec: try WorkflowSpec.parse(json).get()).runExplained()
+    #expect(before.report.builds.isEmpty)
+    #expect(before.skipped.contains { $0.hasPrefix("origin/task/012-checkout: only on origin, no commits for") })
+
+    json["claimCommit"] = ["subject": "^claim \\d+"]
+    let r = WorkflowEngine(repo: repo.path, spec: try WorkflowSpec.parse(json).get()).runExplained()
+    let row = try #require(r.report.builds.first { $0.num == "012" })
+    #expect(row.started == false && row.claimedBy == "t" && row.onlyOnOrigin == true)
+    #expect(row.claimedAt == iso("2025-01-01T10:00:00Z"))
+    // Abandoned work is still skipped.
+    #expect(r.skipped.contains { $0.hasPrefix("origin/task/013-coupons: only on origin, no commits for") })
+}

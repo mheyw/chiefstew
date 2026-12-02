@@ -2,8 +2,99 @@ import Foundation
 
 /// Read-only git for the engine: a fixed set of commands that never write, with
 /// `GIT_OPTIONAL_LOCKS=0`.
+///
+/// One reader serves one engine run, and remembers what doesn't change within it: every
+/// branch's tip (one `for-each-ref`), which branches each target contains (one more per target)
+/// and folder listings. A repo with many old branches otherwise costs a git call per branch per
+/// question, which is most of a run's time.
 struct GitReader: Sendable {
     let repo: String
+    let memo = Memo()
+
+    struct Ref: Sendable { var sha: String; var date: Date; var subject: String }
+
+    /// Branch tips by short name (`x`, `origin/x`), and the names in git's order.
+    struct Refs: Sendable {
+        var tips: [String: Ref] = [:]
+        var heads: [String] = []
+        /// Without the `origin/` prefix.
+        var remotes: [String] = []
+    }
+
+    final class Memo: @unchecked Sendable {
+        private let lock = NSLock()
+        private var refs: Refs??
+        private var merged: [String: Set<String>?] = [:]
+        private var lists: [String: [String]] = [:]
+
+        func refs(_ load: () -> Refs?) -> Refs? {
+            lock.lock()
+            if let r = refs { lock.unlock(); return r }
+            lock.unlock()
+            let loaded = load()
+            lock.lock(); defer { lock.unlock() }
+            refs = .some(loaded)
+            return loaded
+        }
+
+        func merged(_ target: String, _ load: () -> Set<String>?) -> Set<String>? {
+            lock.lock()
+            if let m = merged[target] { lock.unlock(); return m }
+            lock.unlock()
+            let loaded = load()
+            lock.lock(); defer { lock.unlock() }
+            merged[target] = .some(loaded)
+            return loaded
+        }
+
+        func list(_ key: String, _ load: () -> [String]) -> [String] {
+            lock.lock()
+            if let l = lists[key] { lock.unlock(); return l }
+            lock.unlock()
+            let loaded = load()
+            lock.lock(); defer { lock.unlock() }
+            lists[key] = loaded
+            return loaded
+        }
+    }
+
+    /// `refs/heads/x` → `x`, `refs/remotes/origin/x` → `origin/x`.
+    static func shortName(_ refname: String) -> String? {
+        if refname.hasPrefix("refs/heads/") { return String(refname.dropFirst(11)) }
+        if refname.hasPrefix("refs/remotes/") { return String(refname.dropFirst(13)) }
+        return nil
+    }
+
+    /// Every local and `origin/…` branch with its tip, read once per run.
+    func refs() -> Refs? {
+        memo.refs {
+            guard let out = run(["for-each-ref", "--format=%(refname)%00%(objectname)%00%(committerdate:unix)%00%(subject)",
+                "refs/heads", "refs/remotes/origin"]) else { return nil }
+            var r = Refs()
+            for line in out.split(separator: "\n") {
+                let p = line.components(separatedBy: "\u{0}")
+                guard p.count >= 3, let name = Self.shortName(p[0]), let t = Double(p[2]) else { continue }
+                let tip = Ref(sha: p[1], date: Date(timeIntervalSince1970: t), subject: p.count > 3 ? p[3] : "")
+                if p[0].hasPrefix("refs/heads/") {
+                    r.heads.append(name)
+                    if r.tips[name] == nil { r.tips[name] = tip }
+                } else {
+                    r.tips[name] = tip  // `origin/x` names the remote branch, as git reads it
+                    r.remotes.append(String(name.dropFirst(7)))
+                }
+            }
+            return r
+        }
+    }
+
+    /// The branches `target` contains, from one `for-each-ref --merged`; nil if git can't say.
+    func mergedBranches(into target: String) -> Set<String>? {
+        memo.merged(target) {
+            guard let out = run(["for-each-ref", "--merged", target, "--format=%(refname)", "refs/heads", "refs/remotes/origin"])
+            else { return nil }
+            return Set(out.split(separator: "\n").compactMap { Self.shortName(String($0)) })
+        }
+    }
 
     func run(_ args: [String]) -> String? {
         guard
@@ -36,11 +127,14 @@ struct GitReader: Sendable {
         }
     }
 
-    func branches() -> [String] { lines(["for-each-ref", "--format=%(refname:short)", "refs/heads"]) }
+    func branches() -> [String] {
+        refs()?.heads ?? lines(["for-each-ref", "--format=%(refname:short)", "refs/heads"])
+    }
 
     /// `origin/…` branches already fetched, without the `origin/` prefix.
     func remoteBranches() -> [String] {
-        lines(["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"])
+        if let r = refs() { return r.remotes.filter { $0 != "HEAD" && !$0.isEmpty } }
+        return lines(["for-each-ref", "--format=%(refname:short)", "refs/remotes/origin"])
             .filter { $0.hasPrefix("origin/") && $0 != "origin/HEAD" && $0 != "origin" }
             .map { String($0.dropFirst(7)) }
     }
@@ -65,8 +159,11 @@ struct GitReader: Sendable {
         return "HEAD"
     }
 
+    /// `ref` is contained in `main`. A branch is looked up in `main`'s merged set (one call for
+    /// every branch); anything else (a SHA, `HEAD`) asks git directly.
     func isMerged(_ ref: String, into main: String) -> Bool {
-        run(["merge-base", "--is-ancestor", ref, main]) != nil
+        if refs()?.tips[ref] != nil, let set = mergedBranches(into: main) { return set.contains(ref) }
+        return run(["merge-base", "--is-ancestor", ref, main]) != nil
     }
 
     /// origin's default branch as a remote ref (`origin/main`), if this clone knows it. Fresher
@@ -152,6 +249,7 @@ struct GitReader: Sendable {
 
     /// The newest commit on `ref`, or the newest that touched `path` on it.
     func lastCommit(_ ref: String, path: String? = nil) -> (date: Date, subject: String)? {
+        if path == nil, let tip = refs()?.tips[ref] { return (tip.date, tip.subject) }
         guard let out = run(["log", "-1", "--format=%ct%x00%s", ref] + (path.map { ["--", $0] } ?? [])) else { return nil }
         let parts = out.trimmingCharacters(in: .newlines).components(separatedBy: "\u{0}")
         guard let t = parts.first.flatMap(Double.init) else { return nil }
@@ -168,7 +266,7 @@ struct GitReader: Sendable {
     }
 
     func list(_ ref: String, _ dir: String) -> [String] {
-        lines(["ls-tree", "--name-only", "\(ref):\(dir.isEmpty ? "" : dir)"])
+        memo.list("\(ref)\u{0}\(dir)") { lines(["ls-tree", "--name-only", "\(ref):\(dir.isEmpty ? "" : dir)"]) }
     }
 }
 
@@ -274,12 +372,23 @@ public struct WorkflowEngine: Sendable {
     /// the repo records its merges, that record decides: such a branch is merged only if main's
     /// copy of its state line says so.
     func mergedInto(_ c: Candidate, main: String, upstream: String?) -> String? {
+        guard spec.merged != nil else { return mergedInto(c.ref, main: main, upstream: upstream) }
         let target = upstream ?? main
-        if spec.merged != nil, git.isMerged(c.ref, into: main) || upstream.map({ git.isMerged(c.ref, into: $0) }) == true {
+        if git.isMerged(c.ref, into: main) || upstream.map({ git.isMerged(c.ref, into: $0) }) == true {
             return recordedMerged(c, on: target) ? target : nil
         }
-        if let into = mergedInto(c.ref, main: main, upstream: upstream) { return into }
-        return recordedMerged(c, on: target) ? target : nil
+        // The record first: reading one file is cheap, and checking for a squash merge is a
+        // whole merge (`merge-tree`). Either one says it's merged.
+        if recordedMerged(c, on: target) { return target }
+        return git.changesNothing(c.ref, into: target) ? target : nil
+    }
+
+    /// A branch with nothing of its own whose tip is the repo's claim commit
+    /// (`workflow.claimCommit`): a claim, however old, not abandoned work.
+    func isClaimOnly(_ ref: String, base: String) -> Bool {
+        guard let re = spec.claimCommit, let subject = git.lastCommit(ref)?.subject, Self.matches(re, subject)
+        else { return false }
+        return git.commitsAhead(ref, of: base) == 0
     }
 
     func recordedMerged(_ c: Candidate, on target: String) -> Bool {
@@ -354,7 +463,8 @@ public struct WorkflowEngine: Sendable {
                     }
                     if spec.includeRemote == nil, let last = git.lastCommit("origin/\(branch)")?.date {
                         let days = Int(Date().timeIntervalSince(last) / 86400)
-                        if days > WorkflowSpec.recentRemoteDays {
+                        // An old claim stays, so `check` can say it's stale instead of it vanishing.
+                        if days > WorkflowSpec.recentRemoteDays, !isClaimOnly(c.ref, base: upstream ?? main) {
                             skipped.append("origin/\(branch): only on origin, no commits for \(days) days (\"remote\": true includes it)")
                             continue
                         }
