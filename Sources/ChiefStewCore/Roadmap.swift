@@ -25,6 +25,9 @@ public struct RoadmapSpec: Sendable, Equatable {
         public var depends: [String]?
         /// A cell with the build's summary. Optional per table, like `depends`.
         public var summary: String?
+        /// The header of a cell listing the IDs a row is ordered after (`020`), read like
+        /// `depends`. An order, not a dependency. Optional per table.
+        public var after: [String]?
     }
 
     public var file: String
@@ -81,7 +84,7 @@ public struct RoadmapSpec: Sendable, Equatable {
 
         var columns = Columns(num: "")
         if let c = o["columns"] as? [String: Any] {
-            unknown(c, ["num", "name", "status", "depends", "summary"], "roadmap.columns")
+            unknown(c, ["num", "name", "status", "depends", "summary", "after"], "roadmap.columns")
             if let num = c["num"] as? String, !num.trimmingCharacters(in: .whitespaces).isEmpty {
                 columns.num = num
             } else {
@@ -96,14 +99,15 @@ public struct RoadmapSpec: Sendable, Equatable {
             if let v = c["summary"] {
                 if let h = header(v) { columns.summary = h } else { fail("roadmap.columns.summary", "must be a column's header text") }
             }
-            if let v = c["depends"] {
+            func headers(_ key: String) -> [String]? {
+                guard let v = c[key] else { return nil }
                 let list = (v as? [Any])?.compactMap(header) ?? header(v).map { [$0] }
-                if let list, !list.isEmpty, (v as? [Any]).map({ $0.count == list.count }) ?? true {
-                    columns.depends = list
-                } else {
-                    fail("roadmap.columns.depends", "must be a column's header text, or a list of them")
-                }
+                if let list, !list.isEmpty, (v as? [Any]).map({ $0.count == list.count }) ?? true { return list }
+                fail("roadmap.columns.\(key)", "must be a column's header text, or a list of them")
+                return nil
             }
+            columns.depends = headers("depends")
+            columns.after = headers("after")
         } else {
             fail("roadmap.columns", "required: the header text of the table columns, e.g. { \"num\": \"#\", \"status\": \"Status\" }")
         }
@@ -144,8 +148,8 @@ public struct RoadmapSpec: Sendable, Equatable {
                 if let sec = d["section"] {
                     if let sec = sec as? String, !sec.trimmingCharacters(in: .whitespaces).isEmpty {
                         spec.dependsSection = sec
-                        if columns.depends == nil {
-                            fail("roadmap.depends.section", "needs roadmap.columns.depends: the header of the links tables' depends column")
+                        if columns.depends == nil && columns.after == nil {
+                            fail("roadmap.depends.section", "needs roadmap.columns.depends (or columns.after): the header of the links tables' depends column")
                         }
                     } else {
                         fail("roadmap.depends.section", "must be a heading's text")
@@ -180,10 +184,14 @@ public struct Roadmap: Sendable, Equatable {
         public var depends: [String] = []
         /// IDs `depends.match` found in the status text.
         public var statusDepends: [String] = []
+        /// IDs from `columns.after`: builds this row is ordered after.
+        public var after: [String] = []
         /// From `columns.summary`.
         public var summary: String = ""
         /// The depends cell as written, resolved into `depends` once every row is known.
         var dependsText: String = ""
+        /// The after cell as written, resolved into `after` likewise.
+        var afterText: String = ""
     }
 
     public struct Group: Sendable, Equatable {
@@ -211,13 +219,17 @@ public struct Roadmap: Sendable, Equatable {
     public var duplicates: [Duplicate] = []
     /// Status text that matched no rule (not even `planned`), so its row counts as planned.
     public var unmatched: [Row] = []
-    /// From the `depends.section` tables: each ID's dependencies, and the line that said so.
+    /// From the `depends.section` tables: each ID's dependencies (`columns.depends`) and orders
+    /// (`columns.after`), and the line that said so.
     public var links: [String: [String]] = [:]
+    public var afterLinks: [String: [String]] = [:]
     public var linkLines: [String: Int] = [:]
-    /// Rows the links tables read (with an ID and a depends cell).
+    /// Rows the links tables read (with an ID and a depends or after cell).
     public var linkRows = 0
-    /// The links tables' cells as written, resolved into `links` once every row is known.
+    /// The links tables' cells as written, resolved into `links` and `afterLinks` once every row
+    /// is known.
     var linkTexts: [String: [String]] = [:]
+    var afterLinkTexts: [String: [String]] = [:]
 
     /// Where it was read from (set by `RoadmapReader`).
     public var file = ""
@@ -344,6 +356,7 @@ public enum RoadmapParser {
             // Optional per table: a table without these columns is read all the same.
             let dependsCol = spec.columns.depends?.lazy.compactMap(index).first
             let summaryCol = spec.columns.summary.flatMap(index)
+            let afterCol = spec.columns.after?.lazy.compactMap(index).first
 
             var rows: [Roadmap.Row] = []
             for (n, cells) in body {
@@ -368,14 +381,8 @@ public enum RoadmapParser {
                 var row = Roadmap.Row(num: num, name: cell(nameCol), status: status, text: text, date: date, line: n)
                 row.summary = cell(summaryCol)
                 if let dependsCol, cells.indices.contains(dependsCol) { row.dependsText = cells[dependsCol] }
-                if let dependsRe {
-                    let ns = text as NSString
-                    if let m = dependsRe.firstMatch(in: text, range: NSRange(location: 0, length: ns.length)) {
-                        let r = m.range(withName: "ids")
-                        // In prose, only words with a digit are IDs: "012 and 014" is two.
-                        if r.location != NSNotFound { row.statusDepends = ids(in: ns.substring(with: r)).filter { $0.contains(where: \.isNumber) } }
-                    }
-                }
+                if let dependsRe { row.statusDepends = proseIDs(text, dependsRe) }
+                if let afterCol, cells.indices.contains(afterCol) { row.afterText = cells[afterCol] }
                 if let num {
                     if let first = firstLine[num] {
                         roadmap.duplicates.append(.init(num: num, line: n, firstLine: first))
@@ -393,24 +400,29 @@ public enum RoadmapParser {
                 roadmap.groups.append(.init(name: group.name, line: group.line, rows: rows))
             }
         }
-        // Depends cells, now that every ID in the file is known.
+        // Depends and after cells, now that every ID in the file is known.
         let known = Set(roadmap.rows.compactMap(\.num))
         for g in roadmap.groups.indices {
             for r in roadmap.groups[g].rows.indices {
-                let text = roadmap.groups[g].rows[r].dependsText
-                if !text.isEmpty { roadmap.groups[g].rows[r].depends = dependsCell(text, known: known) }
+                let row = roadmap.groups[g].rows[r]
+                if !row.dependsText.isEmpty { roadmap.groups[g].rows[r].depends = dependsCell(row.dependsText, known: known) }
+                if !row.afterText.isEmpty { roadmap.groups[g].rows[r].after = dependsCell(row.afterText, known: known) }
             }
         }
-        for (num, texts) in roadmap.linkTexts {
-            var deps: [String] = []
-            for t in texts { for d in dependsCell(t, known: known) where !deps.contains(d) { deps.append(d) } }
-            roadmap.links[num] = deps
+        func resolve(_ texts: [String: [String]]) -> [String: [String]] {
+            texts.mapValues { list in
+                var ids: [String] = []
+                for t in list { for d in dependsCell(t, known: known) where !ids.contains(d) { ids.append(d) } }
+                return ids
+            }
         }
+        roadmap.links = resolve(roadmap.linkTexts)
+        roadmap.afterLinks = resolve(roadmap.afterLinkTexts)
         return roadmap
     }
 
-    /// The `depends.section` tables: each row with an ID and a depends cell adds its IDs to that
-    /// build. Rows repeated across tables add up.
+    /// The `depends.section` tables: each row with an ID and a depends or after cell adds its IDs
+    /// to that build. Rows repeated across tables add up.
     static func readLinks(_ lines: [String], _ range: Range<Int>, _ spec: RoadmapSpec, into roadmap: inout Roadmap) {
         var fence: Substring?
         var i = range.lowerBound
@@ -429,16 +441,20 @@ public enum RoadmapParser {
             func index(_ name: String) -> Int? { header.firstIndex(of: name.trimmingCharacters(in: .whitespaces).lowercased()) }
             let numCol = index(spec.columns.num)
             let depCol = spec.columns.depends?.lazy.compactMap(index).first
+            let afterCol = spec.columns.after?.lazy.compactMap(index).first
             var j = i + 2
             while j < range.upperBound {
                 let l = lines[j]
                 if l.trimmingCharacters(in: .whitespaces).isEmpty || !l.contains("|") { break }
                 let c = cells(l)
-                if let numCol, let depCol, c.indices.contains(numCol), c.indices.contains(depCol) {
+                let dep = depCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
+                let after = afterCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
+                if let numCol, c.indices.contains(numCol), dep != nil || after != nil {
                     let num = plain(c[numCol])
                     if matches(idPattern, num) {
                         roadmap.linkRows += 1
-                        roadmap.linkTexts[num, default: []].append(c[depCol])
+                        if let dep { roadmap.linkTexts[num, default: []].append(dep) }
+                        if let after { roadmap.afterLinkTexts[num, default: []].append(after) }
                         if roadmap.linkLines[num] == nil { roadmap.linkLines[num] = j + 1 }
                     }
                 }
@@ -477,6 +493,24 @@ public enum RoadmapParser {
                 word.contains(where: \.isNumber) || word.contains(":") || known.contains(word)
             else { break }
             if !out.contains(word) { out.append(word) }
+        }
+        return out
+    }
+
+    static let dateShaped = try! NSRegularExpression(pattern: #"^\d{4}-\d{2}-\d{2}"#)
+
+    /// IDs a regex's `ids` group finds in prose, over every match, in order. Only words with a
+    /// digit count ("012 and 014" is two), and never a date.
+    static func proseIDs(_ text: String, _ re: NSRegularExpression) -> [String] {
+        let ns = text as NSString
+        var out: [String] = []
+        for m in re.matches(in: text, range: NSRange(location: 0, length: ns.length)) {
+            let r = m.range(withName: "ids")
+            guard r.location != NSNotFound else { continue }
+            for id in ids(in: ns.substring(with: r))
+            where id.contains(where: \.isNumber) && !matches(dateShaped, id) && !out.contains(id) {
+                out.append(id)
+            }
         }
         return out
     }

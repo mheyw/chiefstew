@@ -276,7 +276,7 @@ Builds come from one of three sources:
 
 | Source | In `.chiefstew.json` | |
 |---|---|---|
-| The markdown roadmap (§4c) | `roadmap`, with `columns.depends` or `depends.match` for links | Every numbered row is a build. The format is in [workflow.md](workflow.md#plan-what-waits-on-what). |
+| The markdown roadmap (§4c) | `roadmap`, with `columns.depends` or `depends.match` for links, and `columns.after` for orders (from v0.2.18) | Every numbered row is a build. The format is in [workflow.md](workflow.md#plan-what-waits-on-what). |
 | A plan file | `"plan": { "file": "docs/plan.jsonl" }` | JSON Lines, one `Build` per line. Read from git on the roadmap's branch (§4c), not the checkout, keyed on its blob ID, 256 KB at most. One build per line keeps merges clean when several agents edit the plan. |
 | A plan command | `"plan": { "command": ["./scripts/plan.sh"] }` | Prints a `BuildList`. It follows §4a and §6: read-only, no network, the status environment, killed after 20 s. `chiefstew check` runs it. |
 
@@ -300,6 +300,7 @@ With both `plan` and `roadmap`, `plan` is the source of builds (`check` says so)
 | `spec.doneAt` | no | ISO 8601 or `YYYY-MM-DD`. |
 | `spec.group` | no | A display group, ordered by first appearance. |
 | `spec.dependsOn` | no | IDs of builds in this repo that must be done first. `other-id:012` names a build in the repo whose `id` is `other-id`; links to other repos are reported but not followed yet. |
+| `spec.after` | no | An order, not a dependency: builds this one should start after, though nothing in it needs them. Same ID forms as `dependsOn`; an ID in both is a dependency. (From v0.2.18.) |
 
 A line or item that isn't a valid `Build` is skipped with its reason; it never stops the rest. If an ID appears twice, the first wins. Any `status` in the input is ignored. Order is meaningful: it's the plan's order everywhere builds are listed.
 
@@ -335,13 +336,14 @@ A plan command prints one, and `chiefstew plan` and `chiefstew ready` print one:
 - `live`: status (§4b) reports the build, so it's in progress whatever the plan says. `state`, `phase` (the active phase's name) and `gatesWaiting` are given only for a live build.
 - `agents`: agent sessions Chief Stew has seen on the build (§3.3). Left out when Chief Stew isn't installed.
 - `unlocks`: the builds that depend on this one: `dependsOn` read backwards.
-- A dependency is **satisfied** when it's `done` or `folded` and not live.
+- `followedBy`: the builds ordered after this one: `after` read backwards. Left out when there are none. (From v0.2.18.)
+- A dependency is **satisfied** when it's `done` or `folded` and not live. An order (`after`) is **kept** once the build before is `done`, `folded` or `dropped` and not live: a dropped build leaves nothing to wait for.
 
 Conditions follow KRM: `type`, `status` (`True`, `False` or `Unknown`), a CamelCase `reason` and a `message`. They come only from stated links, never from prose or order.
 
 | Type | Given for | `True` when |
 |---|---|---|
-| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next`, it's in no cycle, and every dependency is satisfied |
+| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next`, it's in no cycle (of dependencies and orders), every dependency is satisfied, and every order is kept |
 | `Blocked` | every build | a dependency in this repo isn't satisfied |
 | `NeedsReview` | live builds | a gate is waiting |
 
@@ -355,8 +357,12 @@ The first reason that applies is the one given:
 | 4. `Lifecycle` (`False`): marked `active` in the plan, but status doesn't report it | 4. `UnknownDependency` (`Unknown`): a dependency isn't in the plan or status |
 | 5. `Cycle` (`False`): it depends on itself through others | 5. `OtherRepo` (`Unknown`): a dependency is in another repo |
 | 6. `DependsOn` or `DependencyDropped` (`False`), as `Blocked` | 6. `NoDependencies` or `DependenciesDone` (`False`) |
-| 7. `UnknownDependency` or `OtherRepo` (`Unknown`), as `Blocked` | |
-| 8. `NoDependencies` or `DependenciesDone` (`True`) | |
+| 7. `Ordered` (`False`): ordered after a build that isn't finished | |
+| 8. `UnknownDependency` or `OtherRepo` (`Unknown`), as `Blocked` | |
+| 9. `UnknownOrder` or `OtherRepo` (`Unknown`): ordered after a build that isn't in the plan or status, or is in another repo | |
+| 10. `NoDependencies` or `DependenciesDone` (`True`) | |
+
+`Blocked` comes from dependencies alone: an order says "not yet", not "can't". (`Ordered` and `UnknownOrder` are from v0.2.18.)
 
 `NeedsReview` is `GateWaiting` (`True`) or `NoGateWaiting` (`False`).
 

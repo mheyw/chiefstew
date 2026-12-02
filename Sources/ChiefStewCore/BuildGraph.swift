@@ -11,9 +11,12 @@ import Foundation
 /// - Conditions come only from stated edges: nothing is inferred from prose or order.
 public struct BuildGraph: Sendable, Equatable {
     /// A `dependsOn` entry, from the build that states it.
+    /// A `dependsOn` or `after` entry, from the build that states it.
     public struct Link: Sendable, Equatable {
+        public enum Kind: String, Sendable, Equatable { case dependsOn, after }
         public var from: String
         public var to: String
+        public var kind: Kind = .dependsOn
     }
 
     public var repoID: String
@@ -21,9 +24,9 @@ public struct BuildGraph: Sendable, Equatable {
     public var builds: [Build]
     /// Each cycle's members, in plan order.
     public var cycles: [[String]] = []
-    /// Dependencies on an ID that's neither in the plan nor live.
+    /// Links to an ID that's neither in the plan nor live.
     public var unknown: [Link] = []
-    /// Dependencies on a build in another repo (`other-id:012`): not followed in v1.
+    /// Links to a build in another repo (`other-id:012`): not followed in v1.
     public var otherRepo: [Link] = []
     /// Links between builds in this repo.
     public var edges: [Link] = []
@@ -63,34 +66,43 @@ public struct BuildGraph: Sendable, Equatable {
                 uniquingKeysWith: { a, _ in a })
         }
 
-        // Edges, by kind.
+        // Edges, by kind: dependencies, then orders.
         let ids = Set(graph.builds.map(\.id))
         var local: [String: [String]] = [:]
+        var localAfter: [String: [String]] = [:]
         for b in graph.builds {
-            var deps: [String] = []
-            for d in b.spec.dependsOn ?? [] {
-                var target = d
-                if let colon = d.firstIndex(of: ":") {
-                    guard d[..<colon] == repoID else {
-                        graph.otherRepo.append(.init(from: b.id, to: d))
-                        continue
+            for kind in [Link.Kind.dependsOn, .after] {
+                var out: [String] = []
+                for d in (kind == .dependsOn ? b.spec.dependsOn : b.spec.after) ?? [] {
+                    var target = d
+                    if let colon = d.firstIndex(of: ":") {
+                        guard d[..<colon] == repoID else {
+                            graph.otherRepo.append(.init(from: b.id, to: d, kind: kind))
+                            continue
+                        }
+                        target = String(d[d.index(after: colon)...])
                     }
-                    target = String(d[d.index(after: colon)...])
+                    if ids.contains(target) {
+                        if !out.contains(target) { out.append(target) }
+                        graph.edges.append(.init(from: b.id, to: target, kind: kind))
+                    } else {
+                        graph.unknown.append(.init(from: b.id, to: d, kind: kind))
+                    }
                 }
-                if ids.contains(target) {
-                    if !deps.contains(target) { deps.append(target) }
-                    graph.edges.append(.init(from: b.id, to: target))
-                } else {
-                    graph.unknown.append(.init(from: b.id, to: d))
-                }
+                if kind == .dependsOn { local[b.id] = out } else { localAfter[b.id] = out }
             }
-            local[b.id] = deps
         }
         let order = graph.builds.map(\.id)
-        graph.cycles = cycles(order, local)
+        // An order can deadlock as surely as a dependency, so cycles count both.
+        let both = Dictionary(order.map { ($0, (local[$0] ?? []) + (localAfter[$0] ?? [])) }, uniquingKeysWith: { a, _ in a })
+        graph.cycles = cycles(order, both)
         let inCycle = Dictionary(graph.cycles.flatMap { c in c.map { ($0, c) } }, uniquingKeysWith: { a, _ in a })
         var unlocks: [String: [String]] = [:]
-        for b in graph.builds { for d in local[b.id] ?? [] { unlocks[d, default: []].append(b.id) } }
+        var followedBy: [String: [String]] = [:]
+        for b in graph.builds {
+            for d in local[b.id] ?? [] { unlocks[d, default: []].append(b.id) }
+            for d in localAfter[b.id] ?? [] { followedBy[d, default: []].append(b.id) }
+        }
 
         let lifecycle = Dictionary(graph.builds.map { ($0.id, $0.spec.lifecycle) }, uniquingKeysWith: { a, _ in a })
         func finished(_ id: String) -> Bool { live[id] == nil && (lifecycle[id]?.finished ?? false) }
@@ -110,6 +122,7 @@ public struct BuildGraph: Sendable, Equatable {
             let id = b.id
             let row = live[id]
             var status = BuildStatus(live: row != nil, inPlan: inPlan.contains(id), unlocks: unlocks[id] ?? [])
+            status.followedBy = followedBy[id]
             if let row {
                 status.state = row.state.isEmpty ? nil : row.state
                 status.phase = (row.phases ?? []).first { $0.status == "active" && $0.skipped != true }?.name
@@ -120,8 +133,13 @@ public struct BuildGraph: Sendable, Equatable {
 
             let deps = local[id] ?? []
             let blocking = deps.filter { !finished($0) }
-            let unknownDeps = graph.unknown.filter { $0.from == id }.map(\.to)
-            let otherDeps = graph.otherRepo.filter { $0.from == id }.map(\.to)
+            let unknownDeps = graph.unknown.filter { $0.from == id && $0.kind == .dependsOn }.map(\.to)
+            let otherDeps = graph.otherRepo.filter { $0.from == id && $0.kind == .dependsOn }.map(\.to)
+            // An order is kept once the build before is done, folded or dropped (dropping it
+            // means there's nothing to wait for), and not live.
+            let pendingOrder = (localAfter[id] ?? []).filter { live[$0] != nil || !(lifecycle[$0]?.closed ?? false) }
+            let unknownOrder = graph.unknown.filter { $0.from == id && $0.kind == .after }.map(\.to)
+            let otherOrder = graph.otherRepo.filter { $0.from == id && $0.kind == .after }.map(\.to)
             let l = b.spec.lifecycle
             let doneReason = deps.isEmpty ? "NoDependencies" : "DependenciesDone"
             let doneMessage = deps.isEmpty ? "nothing to wait for" : "\(list(deps)) \(deps.count == 1 ? "is" : "are") done"
@@ -163,8 +181,17 @@ public struct BuildGraph: Sendable, Equatable {
                     message: "in a cycle: " + (cycle + [cycle[0]]).joined(separator: " → "))
             } else if blocked.status == .true {
                 ready = .init(type: "Ready", status: .false, reason: blocked.reason, message: "waits for \(list(blocking))")
+            } else if !pendingOrder.isEmpty {
+                ready = .init(type: "Ready", status: .false, reason: "Ordered",
+                    message: "ordered after \(list(pendingOrder)): " + pendingOrder.map(where_).joined(separator: ", "))
             } else if blocked.status == .unknown {
                 ready = .init(type: "Ready", status: .unknown, reason: blocked.reason, message: blocked.message)
+            } else if !unknownOrder.isEmpty {
+                ready = .init(type: "Ready", status: .unknown, reason: "UnknownOrder",
+                    message: "ordered after \(list(unknownOrder)), which \(unknownOrder.count == 1 ? "isn't" : "aren't") in the plan")
+            } else if !otherOrder.isEmpty {
+                ready = .init(type: "Ready", status: .unknown, reason: "OtherRepo",
+                    message: "ordered after \(list(otherOrder)) in another repo (not followed yet)")
             } else {
                 ready = .init(type: "Ready", status: .true, reason: doneReason, message: doneMessage)
             }

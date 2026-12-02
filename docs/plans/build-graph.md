@@ -228,6 +228,17 @@ The emitter rules (§ 2) are unchanged. Every existing build event already refre
 - `workflow.md`: § Plan, and `columns.depends` / `columns.summary` under § Roadmap.
 - `architecture.md`: the Graph tab and `BuildGraph` / `GraphLayout` in the module table; G1, G2, G6, G7 and G8 under "Decisions that hold"; roadmap D4 marked as revisited by G4.
 
+## Where this stands (2026-12-02)
+
+- **Released in v0.2.17:** phase 1 as built (below): `Build` objects, `plan` / `id`, `PlanReader`, `BuildGraph`, `chiefstew plan` / `ready` / `check` Plan section / `prompt plan`, and the roadmap keys `columns.depends`, `columns.summary`, `depends.match`, `depends.section`.
+- **On branch `build-graph-order`, not committed, ready for v0.2.18:** orders. `spec.after`, `status.followedBy`, the `Ordered` and `UnknownOrder` reasons, cycles over dependencies and orders, `check` counting orders, `check` reusing the engine's report instead of running it twice, and `roadmap.columns.after`. Tests pass (210). Docs say "from v0.2.18".
+- **`roadmap.order.match` was replaced by `roadmap.columns.after` before committing.** `order.match` was a regex over free-text notes, tuned to one repo's phrasing: the fragility this plan's Why rules out for a model agents act on. `columns.after` reads a column with the same leading-ID rule as `columns.depends`, in row tables and in `depends.section` tables (an after column alone is enough for a links section), so a repo states order as structure. `proseIDs` stays for `depends.match`, which now reads every match and never a date. Next: commit, merge to main, `./release.sh 0.2.18`, when the owner says.
+- **Go/no-go:** not passed yet. On a real repo, dependencies were read correctly, but most of its sequencing was recorded order, so `ready` listed builds the plan said to hold. Orders fix that once the repo states them structurally. What remains: a large backlog with nothing stated before it is all "ready"; choosing among it is priority, which the model doesn't hold.
+- **Open, decide with the owner:**
+  - A priority or queue field (e.g. `spec.rank`) so `ready` comes back in queue order, or leave priority to the plan's own order. Wait for a repo's plan command to show what's needed.
+  - A build gated on something outside the plan (a trigger) shows as ready.
+  - For repos with tooling, the recommended source is a plan command (the repo's own tool prints a `BuildList`), with markdown readers as the on-ramp.
+
 ## Phases
 
 1. **The model and the CLI; no UI.** `Build` types, `PlanSpec`, `PlanReader` (file, command, markdown with `columns.depends`), repo `id`, `BuildGraph` with conditions and cycle detection, `chiefstew plan`, `chiefstew ready`, `check`'s Plan section, `roadmap.depends.match`, `prompt plan`, and the § 4d contract text, all with unit tests. **Go/no-go:** describe a real repo's plan (a `plan.jsonl` or `columns.depends` on its roadmap). `check` should explain every line, and `chiefstew ready` should list what the owner agrees can start now. If it doesn't, fix the model before drawing anything.
@@ -249,7 +260,8 @@ The emitter rules (§ 2) are unchanged. Every existing build event already refre
      - **`roadmap.depends.section`** (new): a heading whose tables only supply links to builds read elsewhere.
      - **`columns.depends` takes a list of headers.**
      - **A depends cell is its leading list of IDs**, after dropping struck-through text and `(…)` notes; a word with no digit counts only if it's a row's ID. The first rule (every ID-shaped word) read notes, dates and plain words as links.
-     - **Not modelled yet, so shown as ready:** a build waiting on something outside the plan (an external trigger), and an order that isn't a dependency ("after 020" as a preference). Decide with the owner whether either needs a field before phase 2.
+     - **Orders (v0.2.18):** a real plan separated "depends on" from "recorded order", and most of its sequencing was order. Without it, `ready` listed builds the plan said to hold. So `spec.after` and `roadmap.columns.after` (a column read like `columns.depends`; a prose regex was tried first and dropped as too fragile) add a second kind of link: an unfinished build before makes `Ready` False with `Ordered`, never `Blocked`. Cycles count both kinds. `followedBy` is `after` read backwards.
+     - **Still not modelled:** a build waiting on something outside the plan (an external trigger), so it shows as ready. And `ready` stays long on a large backlog: a build with nothing stated before it is startable, and choosing among those is priority (the repo's batch), which the plan doesn't hold.
    - `check` reads status from the built-in engine (never a status command), so a `dependsOn` naming a live build outside the plan resolves there as in `plan` and `ready`; for a status-command repo, its unknown-ID list says a live build would still resolve. The wizard's live check runs a plan command with the app's login PATH.
 2. **The Graph tab.** `GraphLayout` with unit tests (determinism, ranks, no overlaps, stability when only status changes), `GraphView`, `BuildInspector`, `WindowTab.graph`, `RoadmapPlan` built from `[Build]`, a demo (`dev/demo.sh graph`), and snapshots.
 3. **Events and artefacts.** CloudEvents in the inbox, `build.changed`, and gate digests with "changed since approved".

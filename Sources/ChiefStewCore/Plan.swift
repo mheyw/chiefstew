@@ -141,11 +141,15 @@ public enum PlanParser {
                 // A word with no digit is only an ID if it's a build's ("replaced by 013" isn't
                 // two links), so prose in a cell can't invent dependencies.
                 deps = deps.filter { Build.isDependency($0) && ($0.contains(where: \.isNumber) || $0.contains(":") || numbered.contains($0)) }
+                // An order that's also a dependency is only a dependency; a build isn't after itself.
+                var after: [String] = []
+                for a in row.after + (roadmap.afterLinks[num] ?? [])
+                where Build.isDependency(a) && !deps.contains(a) && a != num && !after.contains(a) { after.append(a) }
                 let spec = BuildSpec(
                     title: row.name.isEmpty ? num : row.name, summary: row.summary.isEmpty ? nil : row.summary,
                     lifecycle: Lifecycle(row.status), note: row.text.isEmpty ? nil : row.text,
                     doneAt: row.date.map(day.string(from:)), group: group.name.isEmpty ? nil : group.name,
-                    dependsOn: deps.isEmpty ? nil : deps)
+                    dependsOn: deps.isEmpty ? nil : deps, after: after.isEmpty ? nil : after)
                 plan.lines[num] = row.line
                 plan.builds.append(Build(num, spec))
                 if !row.statusDepends.isEmpty { plan.fromProse[num] = row.statusDepends }

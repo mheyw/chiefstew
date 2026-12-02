@@ -600,3 +600,185 @@ private let linkedRoadmap = """
     #expect(!r.text.contains("Unknown IDs"))
     #expect(r.ok)
 }
+
+// MARK: - Order (after)
+
+private func ordered(_ id: String, _ lifecycle: Lifecycle = .planned, deps: [String]? = nil, after: [String]?) -> Build {
+    Build(id, BuildSpec(title: id, lifecycle: lifecycle, dependsOn: deps, after: after))
+}
+
+@Test func afterIsReadAndADependencyIsNotAlsoAnOrder() {
+    let p = PlanParser.jsonl(line("013", "Saved cards", #","dependsOn":["012"],"after":["012","015","not an id"]"#))
+    #expect(p.builds.first?.spec.dependsOn == ["012"])
+    #expect(p.builds.first?.spec.after == ["015"])
+    #expect(p.warnings.map(\.message) == ["spec.after entry not an id isn't an ID or other-id:ID; ignored"])
+}
+
+@Test func anOrderHoldsReadyButDoesntBlock() throws {
+    let p = plan([
+        build("010", .done), build("011", .dropped), build("012"),
+        ordered("020", after: ["012"]),                    // ordered after a planned build
+        ordered("021", after: ["010", "011"]),             // done and dropped both keep the order
+        ordered("022", deps: ["012"], after: ["010"]),     // a dependency outranks an order
+        ordered("023", after: ["099"]),                    // unknown
+        ordered("024", after: ["other-app:007"]),          // another repo
+        ordered("025", after: ["fix-typo"]),               // a live build
+        ordered("030", after: ["031"]), ordered("031", after: ["030"]),
+    ])
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([try row("fix-typo")]))
+    #expect(ready(g, "020") == Condition(type: "Ready", status: .false, reason: "Ordered", message: "ordered after 012: 012 is planned"))
+    #expect(blocked(g, "020")?.status == .false)
+    #expect(ready(g, "021")?.status == .true)
+    #expect(ready(g, "022")?.reason == "DependsOn")
+    #expect(ready(g, "023")?.status == .unknown && ready(g, "023")?.reason == "UnknownOrder")
+    #expect(ready(g, "024")?.status == .unknown && ready(g, "024")?.reason == "OtherRepo")
+    #expect(ready(g, "025")?.message == "ordered after fix-typo: fix-typo is in progress")
+    #expect(ready(g, "030")?.reason == "Cycle" && g.cycles == [["030", "031"]])
+    #expect(g.build("012")?.status?.followedBy == ["020"])
+    #expect(g.build("012")?.status?.unlocks == ["022"])
+    #expect(g.build("013") == nil && g.build("020")?.status?.followedBy == nil)
+    #expect(g.unknown == [.init(from: "023", to: "099", kind: .after)])
+    #expect(g.ready.map(\.id) == ["012", "021"])
+}
+
+@Test func roadmapAfterColumnReadsOrdersInRowTables() throws {
+    let text = """
+        | #   | Build | Status    | Needs | After                          |
+        | --- | ----- | --------- | ----- | ------------------------------ |
+        | 011 | a     | Done      |       |                                |
+        | 012 | b     | Planned   |       | 011, 014 (once the copy lands) |
+        | 013 | c     | Planned   | 012   | 012 and 015 — owner's call     |
+        | 014 | d     | Planned   |       | 014                            |
+        | 015 | e     | Planned   |       | ~~012~~ later                  |
+        """
+    let json: [String: Any] = [
+        "file": "r.md", "columns": ["num": "#", "name": "Build", "status": "Status", "depends": "Needs", "after": "After"],
+        "status": ["done": "^Done", "planned": "^Planned"],
+    ]
+    let r = RoadmapParser.parse(text, try RoadmapSpec.parse(json).get())
+    let rows = Dictionary(r.rows.compactMap { x in x.num.map { ($0, x) } }, uniquingKeysWith: { a, _ in a })
+    // The leading-ID rule: notes, struck text and trailing prose are dropped.
+    #expect(rows["012"]?.after == ["011", "014"])
+    #expect(rows["013"]?.after == ["012", "015"])
+    #expect(rows["015"]?.after == [])
+    let p = PlanParser.builds(from: r)
+    let spec = Dictionary(p.builds.map { ($0.id, $0.spec) }, uniquingKeysWith: { a, _ in a })
+    #expect(spec["012"]?.after == ["011", "014"])
+    // 013 needs 012 and is after 012 and 015: the dependency stays a dependency.
+    #expect(spec["013"]?.dependsOn == ["012"] && spec["013"]?.after == ["015"])
+    // A build isn't after itself.
+    #expect(spec["014"]?.after == nil)
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: RepoSnapshot(path: "/x"))
+    #expect(ready(g, "012")?.reason == "Ordered")
+    #expect(g.ready.map(\.id) == ["014", "015"])
+
+    // The column is optional per table, and takes a list of headers like depends.
+    let list = try RoadmapSpec.parse(json.merging(["columns": ["num": "#", "name": "Build", "status": "Status", "after": ["Then", "After"]]]) { _, new in new }).get()
+    #expect(list.columns.after == ["Then", "After"])
+    #expect(RoadmapParser.parse(text, list).rows.first { $0.num == "012" }?.after == ["011", "014"])
+    guard case .failure(let e) = RoadmapSpec.parse(json.merging(["columns": ["num": "#", "after": ["After", 3]]]) { _, new in new }) else {
+        Issue.record("expected a problem"); return
+    }
+    #expect(e.list.map(\.path) == ["roadmap.columns.after"])
+    // order.match is gone: an unknown key, warned about and ignored.
+    let old = try RoadmapSpec.parse(json.merging(["order": ["match": "after (?<ids>\\d+)"]]) { _, new in new }).get()
+    #expect(old.warnings.map(\.path).contains("roadmap.order"))
+}
+
+@Test func roadmapAfterColumnInLinksTables() throws {
+    let text = """
+        ## Order of work
+
+        | #   | Needs | After            |
+        | --- | ----- | ---------------- |
+        | 012 | 011   | 014              |
+        | 013 |       | 012 (if it fits) |
+        | 014 | 013   | 013              |
+        | 016 |       | 012              |
+
+        ## Stage 2
+
+        | #   | Build | Status  |
+        | --- | ----- | ------- |
+        | 011 | a     | Done    |
+        | 012 | b     | Planned |
+        | 013 | c     | Planned |
+        | 014 | d     | Planned |
+        """
+    let json: [String: Any] = [
+        "file": "r.md", "columns": ["num": "#", "name": "Build", "status": "Status", "after": "After"],
+        "status": ["done": "^Done", "planned": "^Planned"],
+        "depends": ["section": "Order of work"],
+    ]
+    // An after column alone is enough for a links section.
+    let afterOnly = RoadmapParser.parse(text, try RoadmapSpec.parse(json).get())
+    #expect(afterOnly.linkRows == 4 && afterOnly.links.isEmpty)
+    #expect(afterOnly.afterLinks["013"] == ["012"])
+
+    var both = json
+    both["columns"] = ["num": "#", "name": "Build", "status": "Status", "depends": "Needs", "after": "After"]
+    let r = RoadmapParser.parse(text, try RoadmapSpec.parse(both).get())
+    #expect(r.links["012"] == ["011"] && r.afterLinks["012"] == ["014"])
+    let spec = Dictionary(PlanParser.builds(from: r).builds.map { ($0.id, $0.spec) }, uniquingKeysWith: { a, _ in a })
+    #expect(spec["012"]?.dependsOn == ["011"] && spec["012"]?.after == ["014"])
+    #expect(spec["013"]?.after == ["012"])
+    // 014 needs 013 and is after 013: only a dependency.
+    #expect(spec["014"]?.dependsOn == ["013"] && spec["014"]?.after == nil)
+}
+
+@Test func checkListsAfterLinksForIdsThatArentBuilds() throws {
+    let repo = try tempDir().appendingPathComponent("my-app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, "docs/roadmap.md", """
+        ## Order of work
+
+        | #   | After |
+        | --- | ----- |
+        | 012 | 011   |
+        | 016 | 012   |
+
+        ## Stage 2
+
+        | #   | Build | Status  |
+        | --- | ----- | ------- |
+        | 011 | a     | Done    |
+        | 012 | b     | Planned |
+        """)
+    try write(repo, ".chiefstew.json", ##"{ v: 1, roadmap: { file: "docs/roadmap.md", columns: { num: "#", name: "Build", status: "Status", after: "After" }, depends: { section: "Order of work" } } }"##)
+    try commit(repo, "init")
+    let r = WorkflowCheck.run(repo: repo.path)
+    #expect(!r.ok)
+    #expect(r.text.contains("2 builds, 0 links (dependsOn), 1 order (after)"))
+    #expect(r.text.contains("Links tables (\"Order of work\"): 2 rows read, links for 2 IDs"))
+    #expect(r.text.contains("line 6 016 after 012"))
+}
+
+@Test func dependsMatchReadsEveryMatchAndNeverADate() throws {
+    let text = """
+        | #   | Build | Status                                        |
+        | --- | ----- | --------------------------------------------- |
+        | 011 | a     | Done                                          |
+        | 012 | b     | Planned (waits for 011; waits for 2026-11-04) |
+        | 013 | c     | Planned (waits for 011 and 012)               |
+        """
+    let json: [String: Any] = [
+        "file": "r.md", "columns": ["num": "#", "name": "Build", "status": "Status"],
+        "status": ["done": "^Done", "planned": "^Planned"],
+        "depends": ["match": "waits for (?<ids>[^;)]+)"],
+    ]
+    let rows = RoadmapParser.parse(text, try RoadmapSpec.parse(json).get()).rows
+    #expect(rows.first { $0.num == "012" }?.statusDepends == ["011"])
+    #expect(rows.first { $0.num == "013" }?.statusDepends == ["011", "012"])
+}
+
+@Test func checkCountsOrdersAndListsUnknownOnes() throws {
+    let text = planText + line("015", "Coupons", #","after":["013","099"]"#) + "\n"
+    let r = WorkflowCheck.run(repo: try planRepo(text).path)
+    #expect(!r.ok)
+    #expect(r.text.contains("5 builds, 3 links (dependsOn), 2 orders (after)"))
+    #expect(r.text.contains("line 5  015 Coupons · planned  after 013, 099"))
+    #expect(r.text.contains("Unknown IDs in after (not in the plan or status):"))
+    #expect(r.text.contains("015 after 099 (line 5)"))
+    #expect(r.summary.hasSuffix("plan 5 builds, 3 links, 2 orders"))
+}

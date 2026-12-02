@@ -9,6 +9,8 @@ public enum WorkflowCheck {
         public var summary: String
         /// The full report for `chiefstew check`.
         public var text: String
+        /// What the engine found, so the Plan section reuses it instead of running it again.
+        var report: StatusReport? = nil
     }
 
     /// - Parameter client: runs a plan command (contract § 4d), the one thing `check` may run;
@@ -35,7 +37,7 @@ public enum WorkflowCheck {
             result.ok = result.ok && r.ok
         }
         if PlanReader.configured(c) {
-            let p = plan(repo: repo, config: c, client: client)
+            let p = plan(repo: repo, config: c, client: client, report: result.report)
             if !p.text.isEmpty { result.text += "\n\n" + p.text }
             if !p.summary.isEmpty { result.summary += " · " + p.summary }
             result.ok = result.ok && p.ok
@@ -106,7 +108,7 @@ public enum WorkflowCheck {
             }
             let summary = n == 0 ? "Valid · nothing in flight right now"
                 : (["\(n) build\(n == 1 ? "" : "s")"] + parts).joined(separator: " · ")
-            return Result(ok: true, summary: summary, text: lines.joined(separator: "\n"))
+            return Result(ok: true, summary: summary, text: lines.joined(separator: "\n"), report: report)
         }
     }
 

@@ -42,10 +42,14 @@ public struct BuildSpec: Sendable, Equatable, Codable {
     public var group: String?
     /// IDs in this repo; `other-id:012` names a build in another repo (not followed in v1).
     public var dependsOn: [String]?
+    /// An order, not a dependency: builds this one should start after, though nothing in it
+    /// needs them. A build ordered after an unfinished one isn't `Ready` (reason `Ordered`), but
+    /// isn't `Blocked` either.
+    public var after: [String]?
 
     public init(
         title: String, summary: String? = nil, lifecycle: Lifecycle = .planned, note: String? = nil,
-        doneAt: String? = nil, group: String? = nil, dependsOn: [String]? = nil
+        doneAt: String? = nil, group: String? = nil, dependsOn: [String]? = nil, after: [String]? = nil
     ) {
         self.title = title
         self.summary = summary
@@ -54,6 +58,7 @@ public struct BuildSpec: Sendable, Equatable, Codable {
         self.doneAt = doneAt
         self.group = group
         self.dependsOn = dependsOn
+        self.after = after
     }
 }
 
@@ -94,6 +99,9 @@ public struct BuildStatus: Sendable, Equatable, Codable {
     public var agents: Int?
     /// Builds that depend on this one, in plan order.
     public var unlocks: [String]
+    /// Builds ordered after this one (`spec.after` read backwards), in plan order. Left out
+    /// when there are none.
+    public var followedBy: [String]?
     public var conditions: [Condition]
 
     public init(live: Bool = false, inPlan: Bool = true, unlocks: [String] = [], conditions: [Condition] = []) {
@@ -178,24 +186,30 @@ public struct Build: Sendable, Equatable, Codable {
         if let d = spec.doneAt, LooseDate.parse(d) == nil {
             warnings.append("spec.doneAt \"\(d)\" isn't ISO 8601 or YYYY-MM-DD")
         }
-        if let deps = s["dependsOn"] {
-            guard let list = deps as? [Any] else {
-                return .init(problem: "\(name): spec.dependsOn must be a list of IDs")
+        for key in ["dependsOn", "after"] {
+            guard let value = s[key] else { continue }
+            guard let list = value as? [Any] else {
+                return .init(problem: "\(name): spec.\(key) must be a list of IDs")
             }
             var out: [String] = []
             for d in list {
                 guard let id = d as? String, isDependency(id) else {
-                    warnings.append("spec.dependsOn entry \(d) isn't an ID or other-id:ID; ignored")
+                    warnings.append("spec.\(key) entry \(d) isn't an ID or other-id:ID; ignored")
                     continue
                 }
                 if !out.contains(id) { out.append(id) }
             }
-            spec.dependsOn = out.isEmpty ? nil : out
+            if key == "dependsOn" { spec.dependsOn = out.isEmpty ? nil : out } else { spec.after = out.isEmpty ? nil : out }
+        }
+        // A dependency already orders: the same ID in both is only a dependency.
+        if let deps = spec.dependsOn, let after = spec.after {
+            let rest = after.filter { !deps.contains($0) }
+            spec.after = rest.isEmpty ? nil : rest
         }
         var build = Build(name, spec)
         build.metadata.labels = strings(meta["labels"], "metadata.labels")
         build.metadata.annotations = strings(meta["annotations"], "metadata.annotations")
-        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn"]
+        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after"]
         for key in s.keys.sorted() where !known.contains(key) {
             warnings.append("spec.\(key) isn't a key this copy knows; ignored")
         }
