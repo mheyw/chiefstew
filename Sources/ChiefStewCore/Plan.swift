@@ -149,7 +149,8 @@ public enum PlanParser {
                     title: row.name.isEmpty ? num : row.name, summary: row.summary.isEmpty ? nil : row.summary,
                     lifecycle: Lifecycle(row.status), note: row.text.isEmpty ? nil : row.text,
                     doneAt: row.date.map(day.string(from:)), group: group.name.isEmpty ? nil : group.name,
-                    dependsOn: deps.isEmpty ? nil : deps, after: after.isEmpty ? nil : after)
+                    dependsOn: deps.isEmpty ? nil : deps, after: after.isEmpty ? nil : after,
+                    hold: Build.holdReason([row.hold, roadmap.holds[num] ?? ""].filter { !$0.isEmpty }.joined(separator: "; ")))
                 plan.lines[num] = row.line
                 plan.builds.append(Build(num, spec))
                 if !row.statusDepends.isEmpty { plan.fromProse[num] = row.statusDepends }

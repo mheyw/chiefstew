@@ -179,6 +179,8 @@ public struct BuildGraph: Sendable, Equatable {
             } else if let cycle = inCycle[id] {
                 ready = .init(type: "Ready", status: .false, reason: "Cycle",
                     message: "in a cycle: " + (cycle + [cycle[0]]).joined(separator: " → "))
+            } else if let hold = b.spec.hold {
+                ready = .init(type: "Ready", status: .false, reason: "Held", message: "held: \(hold)")
             } else if blocked.status == .true {
                 ready = .init(type: "Ready", status: .false, reason: blocked.reason, message: "waits for \(list(blocking))")
             } else if !pendingOrder.isEmpty {

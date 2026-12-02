@@ -46,10 +46,15 @@ public struct BuildSpec: Sendable, Equatable, Codable {
     /// needs them. A build ordered after an unfinished one isn't `Ready` (reason `Ordered`), but
     /// isn't `Blocked` either.
     public var after: [String]?
+    /// A hold: why this build shouldn't start yet, for a reason that isn't another build (a
+    /// trigger outside the plan, someone else's build). A held build isn't `Ready` (reason
+    /// `Held`), but isn't `Blocked` either.
+    public var hold: String?
 
     public init(
         title: String, summary: String? = nil, lifecycle: Lifecycle = .planned, note: String? = nil,
-        doneAt: String? = nil, group: String? = nil, dependsOn: [String]? = nil, after: [String]? = nil
+        doneAt: String? = nil, group: String? = nil, dependsOn: [String]? = nil, after: [String]? = nil,
+        hold: String? = nil
     ) {
         self.title = title
         self.summary = summary
@@ -59,6 +64,7 @@ public struct BuildSpec: Sendable, Equatable, Codable {
         self.group = group
         self.dependsOn = dependsOn
         self.after = after
+        self.hold = hold
     }
 }
 
@@ -176,6 +182,7 @@ public struct Build: Sendable, Equatable, Codable {
             return t.isEmpty ? nil : t
         }
         var spec = BuildSpec(title: title, summary: text("summary"), note: text("note"), doneAt: text("doneAt"), group: text("group"))
+        spec.hold = text("hold").flatMap(holdReason)
         if let raw = s["lifecycle"] {
             if let l = (raw as? String).flatMap(Lifecycle.init(rawValue:)) {
                 spec.lifecycle = l
@@ -209,7 +216,7 @@ public struct Build: Sendable, Equatable, Codable {
         var build = Build(name, spec)
         build.metadata.labels = strings(meta["labels"], "metadata.labels")
         build.metadata.annotations = strings(meta["annotations"], "metadata.annotations")
-        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after"]
+        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after", "hold"]
         for key in s.keys.sorted() where !known.contains(key) {
             warnings.append("spec.\(key) isn't a key this copy knows; ignored")
         }
@@ -217,6 +224,13 @@ public struct Build: Sendable, Equatable, Codable {
     }
 
     /// `012`, or `other-id:012` for a build in another repo.
+    /// A hold's reason, or nil when the text says nothing: blank, or only marks such as `—` or
+    /// `-` (how tables write an empty cell), so a placeholder never holds a build.
+    public static func holdReason(_ text: String) -> String? {
+        let t = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        return t.contains(where: { $0.isLetter || $0.isNumber }) ? t : nil
+    }
+
     static func isDependency(_ s: String) -> Bool {
         let parts = s.split(separator: ":", omittingEmptySubsequences: false)
         guard parts.count <= 2 else { return false }

@@ -782,3 +782,75 @@ private func ordered(_ id: String, _ lifecycle: Lifecycle = .planned, deps: [Str
     #expect(r.text.contains("015 after 099 (line 5)"))
     #expect(r.summary.hasSuffix("plan 5 builds, 3 links, 2 orders"))
 }
+
+// MARK: - Hold
+
+@Test func aHoldKeepsABuildFromReadyButDoesntBlock() {
+    let p = PlanParser.jsonl([
+        line("010", "Base", #","lifecycle":"done""#),
+        line("012", "Payments", #","hold":"waits for the provider's sandbox""#),
+        line("013", "Refunds", #","dependsOn":["012"],"hold":"a teammate's""#),
+        line("014", "Coupons", #","hold":"—""#),
+        line("015", "Invoices", #","dependsOn":["010"],"hold":"  ""#),
+        line("016", "Wallets", #","hold":7"#),
+    ].joined(separator: "\n"))
+    let spec = Dictionary(p.builds.map { ($0.id, $0.spec) }, uniquingKeysWith: { a, _ in a })
+    // A placeholder or a blank isn't a hold.
+    #expect(spec["014"]?.hold == nil && spec["015"]?.hold == nil)
+    #expect(p.warnings.map(\.message) == ["spec.hold must be a string; ignored"])
+
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: RepoSnapshot(path: "/x"))
+    #expect(ready(g, "012") == Condition(type: "Ready", status: .false, reason: "Held", message: "held: waits for the provider's sandbox"))
+    #expect(g.build("012")?.status?.condition("Blocked")?.status == .false)
+    // A hold comes before the dependencies: it's the reason the owner stated.
+    #expect(ready(g, "013")?.reason == "Held")
+    #expect(g.build("013")?.status?.condition("Blocked")?.reason == "DependsOn")
+    #expect(g.ready.map(\.id) == ["014", "015", "016"])
+}
+
+@Test func aLiveBuildIsLiveEvenWhenHeld() throws {
+    let p = PlanParser.jsonl(line("012", "Payments", #","hold":"waits for the sandbox""#))
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([try row("012")]))
+    #expect(ready(g, "012")?.reason == "Live")
+}
+
+@Test func roadmapHoldColumnInRowAndLinksTables() throws {
+    let text = """
+        ## Order of work
+
+        | #   | Hold                 |
+        | --- | -------------------- |
+        | 013 | a teammate's         |
+        | 014 | —                    |
+        | 016 | after the launch     |
+
+        ## Stage 2
+
+        | #   | Build | Status  | Hold                          |
+        | --- | ----- | ------- | ----------------------------- |
+        | 012 | b     | Planned | waits for the **sandbox**     |
+        | 013 | c     | Planned | until the trial ends          |
+        | 014 | d     | Planned | -                             |
+        """
+    let json: [String: Any] = [
+        "file": "r.md", "columns": ["num": "#", "name": "Build", "status": "Status", "hold": "Hold"],
+        "status": ["planned": "^Planned"],
+        "depends": ["section": "Order of work"],
+    ]
+    let r = RoadmapParser.parse(text, try RoadmapSpec.parse(json).get())
+    #expect(r.linkRows == 2)
+    #expect(r.holds == ["013": "a teammate's", "016": "after the launch"])
+    let spec = Dictionary(PlanParser.builds(from: r).builds.map { ($0.id, $0.spec) }, uniquingKeysWith: { a, _ in a })
+    // Plain text, as the cell says it; a row's own hold comes first.
+    #expect(spec["012"]?.hold == "waits for the sandbox")
+    #expect(spec["013"]?.hold == "until the trial ends; a teammate's")
+    #expect(spec["014"]?.hold == nil)
+}
+
+@Test func checkCountsAndShowsHolds() throws {
+    let text = planText + line("015", "Coupons", #","hold":"waits for the sandbox""#) + "\n"
+    let r = WorkflowCheck.run(repo: try planRepo(text).path)
+    #expect(r.text.contains("5 builds, 3 links (dependsOn), 1 held"))
+    #expect(r.text.contains("015 Coupons · planned  held: waits for the sandbox"))
+    #expect(r.summary.hasSuffix("plan 5 builds, 3 links, 1 held"))
+}

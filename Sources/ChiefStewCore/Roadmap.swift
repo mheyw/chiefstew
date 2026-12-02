@@ -28,6 +28,9 @@ public struct RoadmapSpec: Sendable, Equatable {
         /// The header of a cell listing the IDs a row is ordered after (`020`), read like
         /// `depends`. An order, not a dependency. Optional per table.
         public var after: [String]?
+        /// The header of a cell saying why a row is held (a trigger, someone else's build). Any
+        /// text in it holds the build; blank or `—` doesn't. Optional per table.
+        public var hold: [String]?
     }
 
     public var file: String
@@ -84,7 +87,7 @@ public struct RoadmapSpec: Sendable, Equatable {
 
         var columns = Columns(num: "")
         if let c = o["columns"] as? [String: Any] {
-            unknown(c, ["num", "name", "status", "depends", "summary", "after"], "roadmap.columns")
+            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold"], "roadmap.columns")
             if let num = c["num"] as? String, !num.trimmingCharacters(in: .whitespaces).isEmpty {
                 columns.num = num
             } else {
@@ -108,6 +111,7 @@ public struct RoadmapSpec: Sendable, Equatable {
             }
             columns.depends = headers("depends")
             columns.after = headers("after")
+            columns.hold = headers("hold")
         } else {
             fail("roadmap.columns", "required: the header text of the table columns, e.g. { \"num\": \"#\", \"status\": \"Status\" }")
         }
@@ -148,8 +152,8 @@ public struct RoadmapSpec: Sendable, Equatable {
                 if let sec = d["section"] {
                     if let sec = sec as? String, !sec.trimmingCharacters(in: .whitespaces).isEmpty {
                         spec.dependsSection = sec
-                        if columns.depends == nil && columns.after == nil {
-                            fail("roadmap.depends.section", "needs roadmap.columns.depends (or columns.after): the header of the links tables' depends column")
+                        if columns.depends == nil && columns.after == nil && columns.hold == nil {
+                            fail("roadmap.depends.section", "needs roadmap.columns.depends (or columns.after or columns.hold): the header of the links tables' depends column")
                         }
                     } else {
                         fail("roadmap.depends.section", "must be a heading's text")
@@ -186,6 +190,8 @@ public struct Roadmap: Sendable, Equatable {
         public var statusDepends: [String] = []
         /// IDs from `columns.after`: builds this row is ordered after.
         public var after: [String] = []
+        /// From `columns.hold`, as plain text: why the row is held. Empty when it isn't.
+        public var hold: String = ""
         /// From `columns.summary`.
         public var summary: String = ""
         /// The depends cell as written, resolved into `depends` once every row is known.
@@ -223,8 +229,10 @@ public struct Roadmap: Sendable, Equatable {
     /// (`columns.after`), and the line that said so.
     public var links: [String: [String]] = [:]
     public var afterLinks: [String: [String]] = [:]
+    /// Holds from the links tables' `columns.hold` cells; several for one ID are joined with `; `.
+    public var holds: [String: String] = [:]
     public var linkLines: [String: Int] = [:]
-    /// Rows the links tables read (with an ID and a depends or after cell).
+    /// Rows the links tables read (with an ID and a depends, after or hold cell).
     public var linkRows = 0
     /// The links tables' cells as written, resolved into `links` and `afterLinks` once every row
     /// is known.
@@ -357,6 +365,7 @@ public enum RoadmapParser {
             let dependsCol = spec.columns.depends?.lazy.compactMap(index).first
             let summaryCol = spec.columns.summary.flatMap(index)
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
+            let holdCol = spec.columns.hold?.lazy.compactMap(index).first
 
             var rows: [Roadmap.Row] = []
             for (n, cells) in body {
@@ -383,6 +392,7 @@ public enum RoadmapParser {
                 if let dependsCol, cells.indices.contains(dependsCol) { row.dependsText = cells[dependsCol] }
                 if let dependsRe { row.statusDepends = proseIDs(text, dependsRe) }
                 if let afterCol, cells.indices.contains(afterCol) { row.afterText = cells[afterCol] }
+                row.hold = Build.holdReason(cell(holdCol)) ?? ""
                 if let num {
                     if let first = firstLine[num] {
                         roadmap.duplicates.append(.init(num: num, line: n, firstLine: first))
@@ -442,6 +452,7 @@ public enum RoadmapParser {
             let numCol = index(spec.columns.num)
             let depCol = spec.columns.depends?.lazy.compactMap(index).first
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
+            let holdCol = spec.columns.hold?.lazy.compactMap(index).first
             var j = i + 2
             while j < range.upperBound {
                 let l = lines[j]
@@ -449,12 +460,14 @@ public enum RoadmapParser {
                 let c = cells(l)
                 let dep = depCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
                 let after = afterCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
-                if let numCol, c.indices.contains(numCol), dep != nil || after != nil {
+                let hold = holdCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
+                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil {
                     let num = plain(c[numCol])
                     if matches(idPattern, num) {
                         roadmap.linkRows += 1
                         if let dep { roadmap.linkTexts[num, default: []].append(dep) }
                         if let after { roadmap.afterLinkTexts[num, default: []].append(after) }
+                        if let hold { roadmap.holds[num] = roadmap.holds[num].map { "\($0); \(hold)" } ?? hold }
                         if roadmap.linkLines[num] == nil { roadmap.linkLines[num] = j + 1 }
                     }
                 }

@@ -48,7 +48,8 @@ extension WorkflowCheck {
             .compactMap { s in counts[s].map { "\($0) \(words[s]!)" } }.joined(separator: ", ")
         let links = builds.reduce(0) { $0 + ($1.spec.dependsOn?.count ?? 0) }
         let orders = builds.reduce(0) { $0 + ($1.spec.after?.count ?? 0) }
-        let orderText = orders == 0 ? "" : ", \(orders) order\(orders == 1 ? "" : "s") (after)"
+        let held = builds.filter { $0.spec.hold != nil }.count
+        let orderText = (orders == 0 ? "" : ", \(orders) order\(orders == 1 ? "" : "s") (after)") + (held == 0 ? "" : ", \(held) held")
         let isRoadmap: Bool
         if case .roadmap = plan.source { isRoadmap = true } else { isRoadmap = false }
         if builds.isEmpty && isRoadmap {
@@ -68,12 +69,13 @@ extension WorkflowCheck {
         }
         // Every build, so each line of the plan is accounted for.
         let unit = { () -> String in if case .command = plan.source { return "item" } else { return "line" } }()
-        if links > 0 || orders > 0 || !isRoadmap {
+        if links > 0 || orders > 0 || held > 0 || !isRoadmap {
             lines.append("")
             for b in builds {
                 var line = "  \(unit) \(plan.lines[b.id].map(String.init) ?? "?")  \(b.id) \(b.spec.title) · \(b.spec.lifecycle.rawValue)"
                 if let deps = b.spec.dependsOn { line += "  ← \(deps.joined(separator: ", "))" }
                 if let after = b.spec.after { line += "  after \(after.joined(separator: ", "))" }
+                if let hold = b.spec.hold { line += "  held: \(hold)" }
                 lines.append(line)
             }
         }
@@ -101,7 +103,7 @@ extension WorkflowCheck {
         list("Cycles (none of these can be ready)", graph.cycles.map { ($0 + [$0[0]]).joined(separator: " → ") })
         if isRoadmap, let r = plan.roadmap, let section = c.roadmap?.dependsSection {
             lines.append("")
-            let linked = Set(r.links.keys).union(r.afterLinks.keys)
+            let linked = Set(r.links.keys).union(r.afterLinks.keys).union(r.holds.keys)
             lines.append("  Links tables (\"\(section)\"): \(r.linkRows) row\(r.linkRows == 1 ? "" : "s") read, links for \(linked.count) ID\(linked.count == 1 ? "" : "s")")
             let ids = Set(builds.map(\.id))
             let orphans = linked.filter { !ids.contains($0) }.sorted { (r.linkLines[$0] ?? 0) < (r.linkLines[$1] ?? 0) }
@@ -109,6 +111,7 @@ extension WorkflowCheck {
                 var s = "line \(r.linkLines[id] ?? 0) \(id)"
                 if let d = r.links[id], !d.isEmpty { s += " ← \(d.joined(separator: ", "))" }
                 if let a = r.afterLinks[id], !a.isEmpty { s += " after \(a.joined(separator: ", "))" }
+                if let h = r.holds[id] { s += " held: \(h)" }
                 return s
             })
             if !orphans.isEmpty { ok = false }
@@ -126,7 +129,7 @@ extension WorkflowCheck {
         if !plan.skipped.isEmpty || !graph.unknown.isEmpty || !graph.cycles.isEmpty { ok = false }
         if !isRoadmap && !plan.duplicates.isEmpty { ok = false }
         let summary = builds.isEmpty ? (isRoadmap ? "plan 0 builds" : "plan ✗")
-            : "plan \(builds.count) builds, \(links) links" + (orders == 0 ? "" : ", \(orders) orders")
+            : "plan \(builds.count) builds, \(links) links" + (orders == 0 ? "" : ", \(orders) orders") + (held == 0 ? "" : ", \(held) held")
         return Result(ok: ok, summary: summary, text: lines.joined(separator: "\n"))
     }
 }
