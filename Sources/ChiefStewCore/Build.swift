@@ -58,6 +58,9 @@ public struct BuildSpec: Sendable, Equatable, Codable {
     public var claimedBy: String?
     /// When it was claimed: ISO 8601 or `YYYY-MM-DD`, as written.
     public var claimedAt: String?
+    /// Priority: lower goes first. Equal ranks are interchangeable on purpose; no rank means not
+    /// yet triaged. `chiefstew ready` sorts by it (from v0.2.23).
+    public var rank: Double?
 
     public init(
         title: String, summary: String? = nil, lifecycle: Lifecycle = .planned, note: String? = nil,
@@ -255,6 +258,13 @@ public struct Build: Sendable, Equatable, Codable {
         spec.hold = text("hold").flatMap(holdReason)
         spec.claimedBy = text("claimedBy").flatMap(holdReason)
         spec.claimedAt = text("claimedAt")
+        if let r = s["rank"] {
+            if let n = r as? NSNumber, CFGetTypeID(n) != CFBooleanGetTypeID(), n.doubleValue.isFinite {
+                spec.rank = n.doubleValue
+            } else {
+                warnings.append("spec.rank must be a number (lower goes first); ignored")
+            }
+        }
         if let d = spec.claimedAt, LooseDate.parse(d) == nil {
             warnings.append("spec.claimedAt \"\(d)\" isn't ISO 8601 or YYYY-MM-DD")
         }
@@ -291,7 +301,7 @@ public struct Build: Sendable, Equatable, Codable {
         var build = Build(name, spec)
         build.metadata.labels = strings(meta["labels"], "metadata.labels")
         build.metadata.annotations = strings(meta["annotations"], "metadata.annotations")
-        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after", "hold", "claimedBy", "claimedAt"]
+        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after", "hold", "claimedBy", "claimedAt", "rank"]
         for key in s.keys.sorted() where !known.contains(key) {
             warnings.append("spec.\(key) isn't a key this copy knows; ignored")
         }

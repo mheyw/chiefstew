@@ -344,9 +344,9 @@ public enum Aliases {
 /// A repo's definition of ready: `"ready": { "requires": ["summary", "labels.size"] }`. Each
 /// criterion is a field a build must have, present and not blank.
 public enum ReadyCriteria {
-    /// `summary`, `labels.<key>` or `annotations.<key>`.
+    /// `summary`, `rank`, `labels.<key>` or `annotations.<key>`.
     public static func isKnown(_ field: String) -> Bool {
-        if field == "summary" { return true }
+        if field == "summary" || field == "rank" { return true }
         for prefix in ["labels.", "annotations."] where field.hasPrefix(prefix) {
             return field.count > prefix.count
         }
@@ -366,7 +366,7 @@ public enum ReadyCriteria {
         var out: [String] = []
         for f in list {
             guard let f = f as? String, isKnown(f) else {
-                warnings.append(.init(path: "ready.requires", message: "\(f) isn't a field this copy checks (summary, labels.<key>, annotations.<key>); ignored"))
+                warnings.append(.init(path: "ready.requires", message: "\(f) isn't a field this copy checks (summary, rank, labels.<key>, annotations.<key>); ignored"))
                 continue
             }
             if !out.contains(f) { out.append(f) }
@@ -379,6 +379,7 @@ public enum ReadyCriteria {
         func has(_ v: String?) -> Bool { v.map { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty } ?? false }
         return requires.filter { f in
             if f == "summary" { return !has(b.spec.summary) }
+            if f == "rank" { return b.spec.rank == nil }
             if f.hasPrefix("labels.") { return !has(b.metadata.labels?[String(f.dropFirst(7))]) }
             if f.hasPrefix("annotations.") { return !has(b.metadata.annotations?[String(f.dropFirst(12))]) }
             return false

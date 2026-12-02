@@ -587,7 +587,7 @@ private func claimsGraph(me: Identity? = sam, rows: [BuildRow] = []) throws -> B
 // MARK: - Definition of ready
 
 @Test func theDefinitionOfReadyIsFieldsABuildMustHave() throws {
-    let parsed = ReadyCriteria.parse(["requires": ["summary", "labels.size", "rank", "labels."], "when": "x"])
+    let parsed = ReadyCriteria.parse(["requires": ["summary", "labels.size", "estimate", "labels."], "when": "x"])
     #expect(parsed.requires == ["summary", "labels.size"])
     #expect(parsed.warnings.map(\.path) == ["ready.when", "ready.requires", "ready.requires"])
 
@@ -636,4 +636,84 @@ private func claimsGraph(me: Identity? = sam, rows: [BuildRow] = []) throws -> B
     #expect(text.contains("012 Checkout flow: not refined: no summary"))
     #expect(text.contains("Stages: 4 planned, 1 done"))
     #expect(Stage.allCases.count == 8)
+}
+
+// MARK: - Rank (v0.2.23)
+
+@Test func rankIsANumberLowerFirst() {
+    let p = PlanParser.jsonl([
+        line("012", "Checkout flow", #","rank":2"#),
+        line("013", "Saved cards", #","rank":1.5"#),
+        line("014", "Gift wrap", #","rank":"high""#),
+        line("015", "Coupons", #","rank":true"#),
+    ].joined(separator: "\n"))
+    #expect(p.builds.map(\.spec.rank) == [2, 1.5, nil, nil])
+    #expect(p.warnings.map(\.line) == [3, 4])
+    #expect(BuildList(items: [p.builds[1]]).json().contains(#""rank" : 1.5"#))
+}
+
+@Test func readySortsByRankEqualRanksKeepPlanOrderAndTheUnrankedGoLast() throws {
+    let p = PlanParser.jsonl([
+        line("011", "Search"),
+        line("012", "Checkout flow", #","rank":2"#),
+        line("013", "Saved cards", #","rank":1"#),
+        line("014", "Gift wrap", #","rank":2"#),
+        line("015", "Coupons", #","rank":1,"claimedBy":"kai""#),
+        line("016", "Refunds", #","claimedBy":"Sam Lee""#),
+    ].joined(separator: "\n"))
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([]), me: sam)
+    // Ready itself stays in plan order; the list `ready` prints is by rank.
+    #expect(g.ready.map(\.id) == ["011", "012", "013", "014", "015", "016"])
+    #expect(g.ready(everyone: false).map(\.id) == ["013", "012", "014", "011", "016"])
+    // Grouped first (yours, unclaimed, each person), then by rank.
+    #expect(g.ready(everyone: true).map(\.id) == ["016", "013", "012", "014", "011", "015"])
+    #expect(g.readyNotes().contains("2 ready builds have no rank, so they're listed last: 011, 016."))
+}
+
+@Test func noRankAnywhereSaysNothingAndKeepsPlanOrder() {
+    let p = PlanParser.jsonl([line("012", "Checkout flow"), line("013", "Saved cards")].joined(separator: "\n"))
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([]))
+    #expect(g.ready(everyone: false).map(\.id) == ["012", "013"])
+    #expect(g.readyNotes().isEmpty)
+}
+
+@Test func aRoadmapRankColumnReadsTheFirstNumber() throws {
+    let text = """
+        ## Order of work
+
+        | #   | Rank |
+        | --- | ---- |
+        | 013 | 3    |
+        | 014 | 9    |
+
+        ## Stage 2
+
+        | #   | Build | Status  | Rank |
+        | --- | ----- | ------- | ---- |
+        | 012 | a     | Planned | P1   |
+        | 013 | b     | Planned |      |
+        | 014 | c     | Planned | 2.5  |
+        | 015 | d     | Planned | —    |
+        """
+    let json: [String: Any] = [
+        "file": "r.md", "columns": ["num": "#", "name": "Build", "status": "Status", "rank": "Rank"],
+        "status": ["planned": "^Planned"], "depends": ["section": "Order of work"],
+    ]
+    let builds = PlanParser.builds(from: RoadmapParser.parse(text, try RoadmapSpec.parse(json).get())).builds
+    // A row's own cell wins; a blank one falls back to the links tables.
+    #expect(builds.map(\.spec.rank) == [1, 3, 2.5, nil])
+}
+
+@Test func rankCanBePartOfTheDefinitionOfReadyAndCheckCountsTheUnranked() throws {
+    let p = PlanParser.jsonl([line("012", "Checkout flow", #","rank":1"#), line("013", "Saved cards")].joined(separator: "\n"))
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([]), requires: ReadyCriteria.parse(["requires": ["rank"]]).requires)
+    #expect(g.build("013")?.status?.condition("Ready")?.message == "not refined: no rank")
+    #expect(g.ready.map(\.id) == ["012"])
+
+    let repo = try claimsRepo("")
+    try write(repo, "docs/plan.jsonl", [line("012", "Checkout flow", #","rank":1"#), line("013", "Saved cards")].joined(separator: "\n") + "\n")
+    try commit(repo, "rank")
+    let text = WorkflowCheck.run(repo: repo.path).text
+    #expect(text.contains("Rank: 1 build ranked; 1 ready build without one (untriaged)"))
+    #expect(text.contains("· 013 Saved cards"))
 }

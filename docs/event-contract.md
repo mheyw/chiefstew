@@ -279,7 +279,7 @@ Builds come from one of three sources:
 
 | Source | In `.chiefstew.json` | |
 |---|---|---|
-| The markdown roadmap (§4c) | `roadmap`, with `columns.depends` or `depends.match` for links, `columns.after` for orders (from v0.2.18) and `columns.hold` for holds (from v0.2.19) | Every numbered row is a build. The format is in [workflow.md](workflow.md#plan-what-waits-on-what). |
+| The markdown roadmap (§4c) | `roadmap`, with `columns.depends` or `depends.match` for links, `columns.after` for orders (from v0.2.18), `columns.hold` for holds (from v0.2.19) and `columns.rank` for rank (from v0.2.23) | Every numbered row is a build. The format is in [workflow.md](workflow.md#plan-what-waits-on-what). |
 | A plan file | `"plan": { "file": "docs/plan.jsonl" }` | JSON Lines, one `Build` per line. Read from git on the roadmap's branch (§4c), not the checkout, keyed on its blob ID, 256 KB at most. One build per line keeps merges clean when several agents edit the plan. |
 | A plan command | `"plan": { "command": ["./scripts/plan.sh"] }` | Prints a `BuildList`. It follows §4a and §6: read-only, no network, the status environment, killed after 20 s. `chiefstew check` runs it. |
 
@@ -307,8 +307,9 @@ With both `plan` and `roadmap`, `plan` is the source of builds (`check` says so)
 | `spec.hold` | no | Why the build shouldn't start yet, for a reason that isn't another build: a trigger outside the plan, someone else's build. Text with no letter or digit (`—`) is no hold. A held build isn't `Ready`, but isn't `Blocked`. (From v0.2.19.) |
 | `spec.claimedBy` | no | Who has taken the build on: a name, a login or an email. Text with no letter or digit is nobody. A claims source wins over it (below). Claims never change `Ready`. (From v0.2.22.) |
 | `spec.claimedAt` | no | When it was claimed: ISO 8601 or `YYYY-MM-DD`. Used to find stale claims. (From v0.2.22.) |
+| `spec.rank` | no | Priority, a number: lower goes first. Equal ranks are interchangeable on purpose; no rank means not yet triaged. `chiefstew ready` lists by it. Anything but a number is ignored and reported. (From v0.2.23.) |
 
-A line or item that isn't a valid `Build` is skipped with its reason; it never stops the rest. If an ID appears twice, the first wins. Any `status` in the input is ignored. Order is meaningful: it's the plan's order everywhere builds are listed.
+A line or item that isn't a valid `Build` is skipped with its reason; it never stops the rest. If an ID appears twice, the first wins. Any `status` in the input is ignored. Order is meaningful: it's the plan's order everywhere builds are listed, except `chiefstew ready`, which lists by rank first (below).
 
 #### A `BuildList`
 
@@ -390,11 +391,11 @@ The first reason that applies is the one given:
 
 #### Definition of ready
 
-A repo can say what a build must have, beyond its links, before it's `Ready`: `"ready": { "requires": ["summary", "labels.size"] }` in `.chiefstew.json`. Each entry is a field that must be present and not blank: `summary`, `labels.<key>` or `annotations.<key>`. A roadmap gives its builds labels with `roadmap.columns.labels` (`{ "size": "Size" }`: label to header, read in row tables). A build missing one isn't `Ready` (`NotRefined`), but isn't `Blocked`. An entry this copy doesn't know is ignored and reported by `check`, so a newer criterion never holds every build back on an older copy. `check` lists the builds that aren't refined. (From v0.2.22.)
+A repo can say what a build must have, beyond its links, before it's `Ready`: `"ready": { "requires": ["summary", "labels.size"] }` in `.chiefstew.json`. Each entry is a field that must be present and not blank: `summary`, `rank` (from v0.2.23), `labels.<key>` or `annotations.<key>`. A roadmap gives its builds labels with `roadmap.columns.labels` (`{ "size": "Size" }`: label to header, read in row tables). A build missing one isn't `Ready` (`NotRefined`), but isn't `Blocked`. An entry this copy doesn't know is ignored and reported by `check`, so a newer criterion never holds every build back on an older copy. `check` lists the builds that aren't refined. (From v0.2.22.)
 
 `NeedsReview` is `GateWaiting` (`True`) or `NoGateWaiting` (`False`).
 
-`chiefstew ready` prints the builds whose `Ready` is `True` that are unclaimed or yours, in plan order (`--everyone`: every ready build, from v0.2.22; `--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready, how many are in the backlog, and how many ready builds others have claimed; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
+`chiefstew ready` prints the builds whose `Ready` is `True` that are unclaimed or yours, by `spec.rank` (lower first, the unranked last; from v0.2.23), then in plan order, so equal ranks keep the plan's order (`--everyone`: every ready build, from v0.2.22; `--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready, which ready builds have no rank (once any build has one), how many are in the backlog, and how many ready builds others have claimed; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
 
 #### Claims
 
@@ -437,7 +438,7 @@ A claim line:
 
 **Who "me" is:** the repo's git `user.name` and `user.email`, the login in a GitHub noreply email (`123+sam-l@users.noreply.github.com` is `sam-l`), and the person's aliases. Aliases are Chief Stew's own setting, one list for every repo and never written to a repo: `chiefstew me add NAME`, or Settings → Claims. `chiefstew me` shows who "me" is in a repo. `by` matches when, trimmed, compared case-insensitively and without a leading `@`, it's one of those, or it's `Name <email>` with either part one of those. With no git identity, no claim is yours, and `ready` says so.
 
-**`chiefstew ready`** lists the ready builds that are unclaimed or yours. `--everyone` lists every ready build: yours, then the unclaimed, then each other person's (by name, alphabetically), each in plan order, with each item's `status.claim` saying whose it is. On stderr it groups them for a person:
+**`chiefstew ready`** lists the ready builds that are unclaimed or yours. `--everyone` lists every ready build: yours, then the unclaimed, then each other person's (by name, alphabetically), each by rank then plan order, with each item's `status.claim` saying whose it is. On stderr it groups them for a person:
 
 ```
 Yours (1): 014 Gift wrap

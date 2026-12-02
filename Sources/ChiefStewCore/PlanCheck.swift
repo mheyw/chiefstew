@@ -57,6 +57,7 @@ extension WorkflowCheck {
         let links = builds.reduce(0) { $0 + ($1.spec.dependsOn?.count ?? 0) }
         let orders = builds.reduce(0) { $0 + ($1.spec.after?.count ?? 0) }
         let held = builds.filter { $0.spec.hold != nil }.count
+        let ranked = builds.filter { $0.spec.rank != nil }.count
         let orderText = (orders == 0 ? "" : ", \(orders) order\(orders == 1 ? "" : "s") (after)") + (held == 0 ? "" : ", \(held) held")
         let isRoadmap: Bool
         if case .roadmap = plan.source { isRoadmap = true } else { isRoadmap = false }
@@ -133,6 +134,14 @@ extension WorkflowCheck {
                     lines.append("")
                     lines.append("⚠ roadmap.depends.match found IDs that aren't rows. Prose is fragile: a depends column (roadmap.columns.depends) says the same thing sturdily.")
                 }
+            }
+        }
+        if ranked > 0 {
+            lines.append("")
+            let unranked = graph.ready.filter { $0.spec.rank == nil }
+            lines.append("  Rank: \(ranked) build\(ranked == 1 ? "" : "s") ranked; \(unranked.isEmpty ? "every ready build has one" : "\(unranked.count) ready build\(unranked.count == 1 ? "" : "s") without one (untriaged)")")
+            if !unranked.isEmpty {
+                lines.append("    · " + unranked.prefix(20).map { "\($0.id) \($0.spec.title)" }.joined(separator: ", ") + (unranked.count > 20 ? ", …" : ""))
             }
         }
         if !c.readyRequires.isEmpty {

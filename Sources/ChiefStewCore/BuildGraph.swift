@@ -73,15 +73,27 @@ public struct BuildGraph: Sendable, Equatable {
     /// What `chiefstew ready` lists: the ready builds that are unclaimed or mine. With
     /// `everyone`, every ready build: mine, then unclaimed, then each other person's
     /// (alphabetically), each in plan order.
+    ///
+    /// Within each, by rank (lower first, the unranked last), then plan order: equal ranks are
+    /// interchangeable, so the plan's order decides between them.
     public func ready(everyone: Bool) -> [Build] {
-        guard everyone else { return ready.filter { $0.status?.claim.map(\.mine) ?? true } }
-        func key(_ b: Build) -> (Int, String) {
-            guard let c = b.status?.claim else { return (1, "") }
+        func group(_ b: Build) -> (Int, String) {
+            guard everyone, let c = b.status?.claim else { return (0, "") }
             return c.mine ? (0, "") : (2, Identity.person(c.by))
         }
-        return ready.enumerated().sorted { a, b in
+        func key(_ b: Build) -> (Int, String, Int, Double) {
+            let g = group(b)
+            let unclaimed = everyone && b.status?.claim == nil ? 1 : g.0
+            return (unclaimed, g.1, b.spec.rank == nil ? 1 : 0, b.spec.rank ?? 0)
+        }
+        let list = everyone ? ready : ready.filter { $0.status?.claim.map(\.mine) ?? true }
+        return list.enumerated().sorted { a, b in
             let (ka, kb) = (key(a.element), key(b.element))
-            return ka != kb ? ka < kb : a.offset < b.offset
+            if ka.0 != kb.0 { return ka.0 < kb.0 }
+            if ka.1 != kb.1 { return ka.1 < kb.1 }
+            if ka.2 != kb.2 { return ka.2 < kb.2 }
+            if ka.3 != kb.3 { return ka.3 < kb.3 }
+            return a.offset < b.offset
         }.map(\.element)
     }
 
@@ -135,6 +147,14 @@ public struct BuildGraph: Sendable, Equatable {
             out.append("\(prefix)Marked next, but not ready:")
             for b in stuck.prefix(20) { out.append("  \(b.id) \(b.spec.title): \(b.status?.condition("Ready")?.message ?? "?")") }
             if stuck.count > 20 { out.append("  …and \(stuck.count - 20) more (chiefstew plan has them all)") }
+        }
+        // Only once a repo ranks anything: then an unranked ready build is untriaged.
+        if builds.contains(where: { $0.spec.rank != nil }) {
+            let unranked = ready.filter { $0.spec.rank == nil }
+            if !unranked.isEmpty {
+                let shown = unranked.prefix(10).map(\.id).joined(separator: ", ")
+                out.append("\(prefix)\(unranked.count) ready build\(unranked.count == 1 ? " has" : "s have") no rank, so \(unranked.count == 1 ? "it's" : "they're") listed last: \(shown)\(unranked.count > 10 ? ", …" : "").")
+            }
         }
         let n = backlog.count
         if n > 0 { out.append("\(prefix)\(n) build\(n == 1 ? "" : "s") in the backlog, never ready: chiefstew ready --backlog lists \(n == 1 ? "it" : "them").") }

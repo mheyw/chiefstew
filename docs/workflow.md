@@ -223,6 +223,7 @@ A plan says what each build depends on, so Chief Stew can tell what's **ready to
 - **Backlog**: builds that are planned but not yet placed. They're never ready and aren't blocked either; `chiefstew ready` counts them, and `chiefstew ready --backlog` lists them, so they can be triaged in bulk. Mark a whole group with `group.backlog` (a milestone stays backlog until it's opened), single rows with a `backlog` status rule, or a plan file's build with `"lifecycle": "backlog"`. (From v0.2.21.)
 - `columns.claimedBy`: who has taken the build on (`kai`, `sam@example.com`). A blank cell, or one with only `—` or `-`, is nobody. It can name several headers, and it's read in row tables and in `depends.section` tables (a row's own cell wins). Claims never change what's ready; they decide whose `chiefstew ready` lists it in. (From v0.2.22.)
 - `columns.labels`: cells to copy into each build's labels, label to header (`{ "size": "Size" }`), so a roadmap can meet a definition of ready. Row tables only; a blank or `—` cell is no label. (From v0.2.22.)
+- `columns.rank`: the build's priority, the cell's first number (`2`, `P1`, `1.5`); lower goes first. A blank or `—` cell is no rank. Read in row tables and in `depends.section` tables (a row's own cell wins). See Rank, below. (From v0.2.23.)
 - `columns.summary`: a cell with a line or two about the build.
 
 **2. A plan file**, for a repo without a roadmap, or whose plan should be data: `docs/plan.jsonl`, one `Build` per line, committed on the default branch.
@@ -242,7 +243,9 @@ A plan says what each build depends on, so Chief Stew can tell what's **ready to
 
 **3. A plan command**, when the plan lives where only a program can read it: `"plan": { "command": ["./scripts/plan.sh"] }`, printing a `BuildList`. It must be read-only and stay off the network, like a status command.
 
-**Definition of ready.** (From v0.2.22.) Links say what a build waits for; a team often also wants a build written up before anyone picks it up. Say what it needs with `"ready": { "requires": ["summary", "labels.size"] }`: a build missing one isn't ready (`not refined: no summary`), and `check` lists them.
+**Definition of ready.** (From v0.2.22.) Links say what a build waits for; a team often also wants a build written up before anyone picks it up. Say what it needs with `"ready": { "requires": ["summary", "rank", "labels.size"] }` (any of `summary`, `rank`, `labels.<key>`, `annotations.<key>`): a build missing one isn't ready (`not refined: no summary`), and `check` lists them.
+
+**Rank: what to pick first.** (From v0.2.23.) Orders say "not before"; rank says "this first". Give builds a number (`"rank": 1`, or a `columns.rank` cell), lower first, and `chiefstew ready` lists by it. Equal ranks are interchangeable on purpose: give several builds the same rank rather than chaining them with `after` when any of them could go next. A build with no rank hasn't been triaged: it's listed last, `ready` names it, and `check` counts them. To keep untriaged builds out of `ready` altogether, add `rank` to the definition of ready.
 
 **Stages.** (From v0.2.22.) Every build has a stage, like a column on a board: `backlog` → `planned` → `ready` → `claimed` → `inProgress` → `inReview` → `done` (or `dropped`). It's computed from the plan, the claims and status, so nothing extra is written down; `chiefstew plan` gives each build's, and `check` counts them.
 

@@ -39,6 +39,9 @@ public struct RoadmapSpec: Sendable, Equatable {
         /// Label → header: cells copied into each row's build as `metadata.labels`, so a
         /// roadmap can meet a definition of ready (`"size": "Size"`). Row tables only.
         public var labels: [String: String]?
+        /// The header of a cell with the build's rank: its first number (`2`, `P1`, `1.5`).
+        /// Blank or `—` is no rank. Optional per table.
+        public var rank: [String]?
     }
 
     public var file: String
@@ -101,7 +104,7 @@ public struct RoadmapSpec: Sendable, Equatable {
 
         var columns = Columns(num: "")
         if let c = o["columns"] as? [String: Any] {
-            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold", "claimedBy", "labels"], "roadmap.columns")
+            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold", "claimedBy", "labels", "rank"], "roadmap.columns")
             if let num = c["num"] as? String, !num.trimmingCharacters(in: .whitespaces).isEmpty {
                 columns.num = num
             } else {
@@ -127,6 +130,7 @@ public struct RoadmapSpec: Sendable, Equatable {
             columns.after = headers("after")
             columns.hold = headers("hold")
             columns.claimedBy = headers("claimedBy")
+            columns.rank = headers("rank")
             if let v = c["labels"] {
                 if let d = v as? [String: String], !d.isEmpty, d.values.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                     columns.labels = d
@@ -175,7 +179,7 @@ public struct RoadmapSpec: Sendable, Equatable {
                 if let sec = d["section"] {
                     if let sec = sec as? String, !sec.trimmingCharacters(in: .whitespaces).isEmpty {
                         spec.dependsSection = sec
-                        if columns.depends == nil && columns.after == nil && columns.hold == nil && columns.claimedBy == nil {
+                        if columns.depends == nil && columns.after == nil && columns.hold == nil && columns.claimedBy == nil && columns.rank == nil {
                             fail("roadmap.depends.section", "needs roadmap.columns.depends (or columns.after, columns.hold or columns.claimedBy): the header of the links tables' depends column")
                         }
                     } else {
@@ -219,6 +223,8 @@ public struct Roadmap: Sendable, Equatable {
         public var claimedBy: String = ""
         /// From `columns.labels`: non-blank cells, by label.
         public var labels: [String: String] = [:]
+        /// From `columns.rank`: the cell's first number.
+        public var rank: Double?
         /// From `columns.summary`.
         public var summary: String = ""
         /// The depends cell as written, resolved into `depends` once every row is known.
@@ -260,6 +266,8 @@ public struct Roadmap: Sendable, Equatable {
     public var holds: [String: String] = [:]
     /// Claims from the links tables' `columns.claimedBy` cells; a row's own cell wins.
     public var claimedBy: [String: String] = [:]
+    /// Ranks from the links tables' `columns.rank` cells; a row's own cell wins.
+    public var ranks: [String: Double] = [:]
     public var linkLines: [String: Int] = [:]
     /// Rows the links tables read (with an ID and a depends, after or hold cell).
     public var linkRows = 0
@@ -398,6 +406,7 @@ public enum RoadmapParser {
             let holdCol = spec.columns.hold?.lazy.compactMap(index).first
             let claimedCol = spec.columns.claimedBy?.lazy.compactMap(index).first
             let labelCols = (spec.columns.labels ?? [:]).compactMapValues(index)
+            let rankCol = spec.columns.rank?.lazy.compactMap(index).first
 
             var rows: [Roadmap.Row] = []
             for (n, cells) in body {
@@ -429,6 +438,7 @@ public enum RoadmapParser {
                 row.hold = Build.holdReason(cell(holdCol)) ?? ""
                 row.claimedBy = Build.holdReason(cell(claimedCol)) ?? ""
                 for (label, col) in labelCols { if let v = Build.holdReason(cell(col)) { row.labels[label] = v } }
+                row.rank = rankNumber(cell(rankCol))
                 if let num {
                     if let first = firstLine[num] {
                         roadmap.duplicates.append(.init(num: num, line: n, firstLine: first))
@@ -490,6 +500,7 @@ public enum RoadmapParser {
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
             let holdCol = spec.columns.hold?.lazy.compactMap(index).first
             let claimedCol = spec.columns.claimedBy?.lazy.compactMap(index).first
+            let rankCol = spec.columns.rank?.lazy.compactMap(index).first
             var j = i + 2
             while j < range.upperBound {
                 let l = lines[j]
@@ -499,7 +510,8 @@ public enum RoadmapParser {
                 let after = afterCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
                 let hold = holdCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
                 let claimed = claimedCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
-                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil || claimed != nil {
+                let rank = rankCol.flatMap { c.indices.contains($0) ? rankNumber(plain(c[$0])) : nil }
+                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil || claimed != nil || rank != nil {
                     let num = plain(c[numCol])
                     if matches(idPattern, num) {
                         roadmap.linkRows += 1
@@ -507,6 +519,7 @@ public enum RoadmapParser {
                         if let after { roadmap.afterLinkTexts[num, default: []].append(after) }
                         if let hold { roadmap.holds[num] = roadmap.holds[num].map { "\($0); \(hold)" } ?? hold }
                         if let claimed, roadmap.claimedBy[num] == nil { roadmap.claimedBy[num] = claimed }
+                        if let rank, roadmap.ranks[num] == nil { roadmap.ranks[num] = rank }
                         if roadmap.linkLines[num] == nil { roadmap.linkLines[num] = j + 1 }
                     }
                 }
@@ -514,6 +527,14 @@ public enum RoadmapParser {
             }
             i = j
         }
+    }
+
+    static let number = try! NSRegularExpression(pattern: #"\d+(?:\.\d+)?"#)
+
+    /// A rank cell's first number (`2`, `P1`, `1.5`); nil when it has none.
+    static func rankNumber(_ cell: String) -> Double? {
+        number.firstMatch(in: cell, range: NSRange(cell.startIndex..., in: cell))
+            .flatMap { Range($0.range, in: cell) }.flatMap { Double(cell[$0]) }
     }
 
     static let struck = try! NSRegularExpression(pattern: #"~~.*?~~"#)

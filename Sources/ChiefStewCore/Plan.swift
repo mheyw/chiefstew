@@ -145,13 +145,14 @@ public enum PlanParser {
                 var after: [String] = []
                 for a in row.after + (roadmap.afterLinks[num] ?? [])
                 where Build.isDependency(a) && !deps.contains(a) && a != num && !after.contains(a) { after.append(a) }
-                let spec = BuildSpec(
+                var spec = BuildSpec(
                     title: row.name.isEmpty ? num : row.name, summary: row.summary.isEmpty ? nil : row.summary,
                     lifecycle: Lifecycle(row.status), note: row.text.isEmpty ? nil : row.text,
                     doneAt: row.date.map(day.string(from:)), group: group.name.isEmpty ? nil : group.name,
                     dependsOn: deps.isEmpty ? nil : deps, after: after.isEmpty ? nil : after,
                     hold: Build.holdReason([row.hold, roadmap.holds[num] ?? ""].filter { !$0.isEmpty }.joined(separator: "; ")),
                     claimedBy: row.claimedBy.isEmpty ? roadmap.claimedBy[num] : row.claimedBy)
+                spec.rank = row.rank ?? roadmap.ranks[num]
                 plan.lines[num] = row.line
                 plan.builds.append(Build(num, spec, labels: row.labels.isEmpty ? nil : row.labels))
                 if !row.statusDepends.isEmpty { plan.fromProse[num] = row.statusDepends }
