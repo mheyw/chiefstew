@@ -71,6 +71,10 @@ public struct WorkflowSpec: Sendable, Equatable {
     /// Folder builds only: finished. A folder is never merged, so this is what takes it out of
     /// status (contract § 4b: builds in flight only); a roadmap still lists it.
     public var done: String?
+    /// Branch builds only: a regex on the subject of the commit a branch was cut from. When a
+    /// branch has nothing of its own and its tip's subject matches, that commit is the claim:
+    /// its author claimed the build, at its date. For repos that commit a claim before branching.
+    public var claimCommit: String?
     public var phases: ListRule?
     /// `lanes`, when given, names every route the rule applies to; `lane` stays required so an
     /// older copy, which reads `lane` alone, still reads the rule.
@@ -88,7 +92,7 @@ public struct WorkflowSpec: Sendable, Equatable {
     public static func == (a: WorkflowSpec, b: WorkflowSpec) -> Bool {
         a.builds == b.builds && a.includeRemote == b.includeRemote && a.folder == b.folder && a.state == b.state && a.lane == b.lane
             && a.title == b.title && a.parked == b.parked && a.closed == b.closed && a.merged == b.merged && a.done == b.done
-            && a.phases == b.phases
+            && a.claimCommit == b.claimCommit && a.phases == b.phases
             && a.skip?.lane == b.skip?.lane && a.skip?.lanes == b.skip?.lanes && a.skip?.phases == b.skip?.phases && a.gates == b.gates
             && a.tasks == b.tasks && a.tasksPhases == b.tasksPhases && a.budget == b.budget
     }
@@ -119,6 +123,7 @@ public struct WorkflowSpec: Sendable, Equatable {
         }
         let known: Set<String> = [
             "builds", "folder", "state", "title", "lane", "parked", "closed", "merged", "done", "phases", "gates", "tasks", "budget",
+            "claimCommit",
         ]
         for key in w.keys.sorted() where !known.contains(key) {
             unknown("workflow.\(key)", known)
@@ -156,6 +161,7 @@ public struct WorkflowSpec: Sendable, Equatable {
             "gates": ["file", "section", "list", "phase", "artefact", "approve"],
             "tasks": ["file", "section", "count", "phase"],
             "budget": ["file", "section", "match"],
+            "claimCommit": ["subject"],
         ]
         func object(_ key: String) -> [String: Any]? {
             guard let v = w[key] else { return nil }
@@ -231,6 +237,15 @@ public struct WorkflowSpec: Sendable, Equatable {
             } else if spec.state == nil {
                 fail("workflow.merged", "needs workflow.state: it's matched against the state line")
             } else { spec.merged = re }
+        }
+        if w["claimCommit"] != nil {
+            if case .folders = spec.builds {
+                fail("workflow.claimCommit", "only for builds from branches or worktrees")
+            } else if let s = object("claimCommit")?["subject"] as? String, !s.isEmpty {
+                spec.claimCommit = regex(s, "workflow.claimCommit.subject")
+            } else {
+                fail("workflow.claimCommit", "needs subject: a regex on the claim commit's subject, e.g. { \"subject\": \"^claim \\\\d+\" }")
+            }
         }
         if w["title"] != nil { spec.title = textRule("title") }
         if w["done"] != nil, let re = stateRegex("done") {

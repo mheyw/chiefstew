@@ -28,6 +28,14 @@ public struct RepoConfig: Sendable, Equatable {
     public var plan: PlanSpec?
     /// A broken `plan` is reported on its own, like `roadmapProblem`.
     public var planProblem: String?
+    /// Who has taken builds on (contract § 4d, from v0.2.22): a claims file or command.
+    public var claims: ClaimsSpec?
+    /// A broken `claims` is reported on its own, like `planProblem`.
+    public var claimsProblem: String?
+    /// The repo's definition of ready (contract § 4d, from v0.2.22): fields a build must have,
+    /// beyond what the plan's links say, before it's `Ready`. Criteria this copy doesn't know are
+    /// dropped (and reported), so a newer one never holds every build back.
+    public var readyRequires: [String] = []
     /// The repo's stable `id` as written (a slug such as `my-app`); see `repoID(repo:)`.
     public var id: String?
     /// Top-level keys Chief Stew doesn't know (a misspelt `roadmp`, say), for `chiefstew check`.
@@ -41,7 +49,10 @@ public struct RepoConfig: Sendable, Equatable {
     /// Read the roadmap and plan file from the working tree (the CLI's `--worktree`), not the
     /// default branch. Never set from the file.
     public var fromWorktree = false {
-        didSet { roadmap?.fromWorktree = fromWorktree }
+        didSet {
+            roadmap?.fromWorktree = fromWorktree
+            claims?.fromWorktree = fromWorktree
+        }
     }
 
     /// The repo's stable ID (contract § 4a): `id`, else the repo folder's name.
@@ -50,7 +61,7 @@ public struct RepoConfig: Sendable, Equatable {
     }
 
     public static let fileName = ".chiefstew.json"
-    static let knownKeys: Set<String> = ["v", "name", "id", "status", "sweep", "workflow", "roadmap", "plan"]
+    static let knownKeys: Set<String> = ["v", "name", "id", "status", "sweep", "workflow", "roadmap", "plan", "claims", "ready"]
 
     public init(name: String? = nil, status: [String]?, sweep: [String]?, source: Source) {
         self.name = name
@@ -111,6 +122,19 @@ public struct RepoConfig: Sendable, Equatable {
                     c.planWarnings = r.warnings
                 case .failure(let problems): c.planProblem = problems.description
                 }
+            }
+            if let x = json["claims"] {
+                switch ClaimsSpec.parse(x) {
+                case .success(let r):
+                    c.claims = r.spec
+                    c.planWarnings += r.warnings
+                case .failure(let problems): c.claimsProblem = problems.description
+                }
+            }
+            if let r = json["ready"] {
+                let parsed = ReadyCriteria.parse(r)
+                c.readyRequires = parsed.requires
+                c.planWarnings += parsed.warnings
             }
             // Like `plan`, a bad `id` never fails the load: older copies ignore the key.
             if let id = json["id"] {

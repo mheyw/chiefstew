@@ -150,9 +150,10 @@ public enum PlanParser {
                     lifecycle: Lifecycle(row.status), note: row.text.isEmpty ? nil : row.text,
                     doneAt: row.date.map(day.string(from:)), group: group.name.isEmpty ? nil : group.name,
                     dependsOn: deps.isEmpty ? nil : deps, after: after.isEmpty ? nil : after,
-                    hold: Build.holdReason([row.hold, roadmap.holds[num] ?? ""].filter { !$0.isEmpty }.joined(separator: "; ")))
+                    hold: Build.holdReason([row.hold, roadmap.holds[num] ?? ""].filter { !$0.isEmpty }.joined(separator: "; ")),
+                    claimedBy: row.claimedBy.isEmpty ? roadmap.claimedBy[num] : row.claimedBy)
                 plan.lines[num] = row.line
-                plan.builds.append(Build(num, spec))
+                plan.builds.append(Build(num, spec, labels: row.labels.isEmpty ? nil : row.labels))
                 if !row.statusDepends.isEmpty { plan.fromProse[num] = row.statusDepends }
             }
         }
@@ -185,48 +186,52 @@ public enum PlanReader {
 
     /// A plan file, read from git on the roadmap's branch (contract § 4c), 256 KB at most.
     public static func readFile(repo: String, file: String, worktree: Bool = false) -> Result<Plan, RoadmapProblem> {
+        gitText(repo: repo, file: file, worktree: worktree, what: "The plan").map { t in
+            var plan = PlanParser.jsonl(t.text)
+            plan.source = .file(file)
+            plan.ref = t.ref
+            plan.commit = t.commit
+            plan.blob = t.blob
+            plan.bytes = t.bytes
+            plan.fromOrigin = t.fromOrigin
+            plan.fetchedAt = t.fetchedAt
+            return plan
+        }
+    }
+
+    /// A file's text as committed on the roadmap's branch (contract § 4c), or on disk with
+    /// `worktree`; 256 KB at most. `what` names it in a hint ("The plan").
+    static func gitText(repo: String, file: String, worktree: Bool, what: String) -> Result<(text: String, ref: String, commit: String, blob: String, bytes: Int, fromOrigin: Bool, fetchedAt: Date?), RoadmapProblem> {
         if worktree {
             return RoadmapReader.worktreeText(repo: repo, file: file).map { t in
-                var plan = PlanParser.jsonl(t.text)
-                plan.source = .file(file)
-                plan.ref = RoadmapReader.worktreeRef
-                plan.blob = t.blob
-                plan.bytes = t.bytes
-                return plan
+                (t.text, RoadmapReader.worktreeRef, "", t.blob, t.bytes, false, nil)
             }
         }
         let git = GitReader(repo: PathMatch.normalize(repo))
         guard let (ref, fromOrigin) = RoadmapReader.ref(git) else {
             return .failure(.init(
                 message: "no default branch to read \(file) from",
-                hint: "The plan is read from main (or master, or origin's default branch), and this repo has none."))
+                hint: "\(what) is read from main (or master, or origin's default branch), and this repo has none."))
         }
         guard let blob = git.run(["rev-parse", "--verify", "--quiet", "\(ref):\(file)"])?
             .trimmingCharacters(in: .whitespacesAndNewlines), !blob.isEmpty
         else {
             return .failure(.init(
                 message: "\(file) isn't on \(ref)",
-                hint: "The plan is read from \(ref) in git, so it must be committed there. Check plan.file in .chiefstew.json."))
+                hint: "\(what) is read from \(ref) in git, so it must be committed there. Check the path in .chiefstew.json."))
         }
         let bytes = git.run(["cat-file", "-s", blob]).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         guard bytes <= WorkflowEngine.maxFile else {
             return .failure(.init(
                 message: "\(file) is \(bytes / 1024) KB; the limit is \(WorkflowEngine.maxFile / 1024) KB",
-                hint: "Move finished builds to another file, or split the plan."))
+                hint: "Move finished entries to another file, or split it."))
         }
         guard let text = git.run(["cat-file", "blob", blob]) else {
             return .failure(.init(message: "couldn't read \(file) from \(ref)", hint: nil))
         }
-        var plan = PlanParser.jsonl(text)
-        plan.source = .file(file)
-        plan.ref = ref
-        plan.commit = git.run(["rev-parse", "--verify", "--quiet", "\(ref)^{commit}"])?
+        let commit = git.run(["rev-parse", "--verify", "--quiet", "\(ref)^{commit}"])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-        plan.blob = blob
-        plan.bytes = bytes
-        plan.fromOrigin = fromOrigin
-        if fromOrigin { plan.fetchedAt = git.fetchedAt() }
-        return .success(plan)
+        return .success((text, ref, commit, blob, bytes, fromOrigin, fromOrigin ? git.fetchedAt() : nil))
     }
 
     /// The blob ID of a plan file: what a caller keys a re-read on.

@@ -4,7 +4,10 @@ extension WorkflowCheck {
     /// The Plan part of `check`: where the builds came from, each build and its links, and
     /// everything not read or not resolved, so nothing in the plan goes unexplained. Static: it
     /// doesn't read status, so `Ready` is `chiefstew ready`'s job.
-    static func plan(repo: String, config c: RepoConfig, client: StatusClient, report: StatusReport? = nil) -> Result {
+    static func plan(
+        repo: String, config c: RepoConfig, client: StatusClient, report: StatusReport? = nil,
+        aliases: [String] = [], now: Date = Date()
+    ) -> Result {
         guard let read = PlanReader.read(repo: repo, config: c, client: client) else {
             return Result(ok: true, summary: "", text: "")
         }
@@ -39,7 +42,12 @@ extension WorkflowCheck {
         // status command isn't run by check; such a link may still resolve there.
         var snapshot = RepoSnapshot(path: repo)
         if let spec = c.workflow { snapshot.status = report ?? WorkflowEngine(repo: repo, spec: spec).run().report }
-        let graph = BuildGraph.make(plan: plan, repoID: c.repoID(repo: repo), snapshot: snapshot)
+        var claimsRead: Swift.Result<Claims, RoadmapProblem>?
+        if let spec = c.claims { claimsRead = ClaimsReader.read(repo: repo, spec: spec, client: client) }
+        let me = Identity.read(repo: repo, aliases: aliases)
+        let graph = BuildGraph.make(
+            plan: plan, repoID: c.repoID(repo: repo), snapshot: snapshot,
+            claims: try? claimsRead?.get(), me: me, requires: c.readyRequires)
         let builds = plan.builds
         var counts: [Lifecycle: Int] = [:]
         for b in builds { counts[b.spec.lifecycle, default: 0] += 1 }
@@ -103,7 +111,7 @@ extension WorkflowCheck {
         list("Cycles (none of these can be ready)", graph.cycles.map { ($0 + [$0[0]]).joined(separator: " → ") })
         if isRoadmap, let r = plan.roadmap, let section = c.roadmap?.dependsSection {
             lines.append("")
-            let linked = Set(r.links.keys).union(r.afterLinks.keys).union(r.holds.keys)
+            let linked = Set(r.links.keys).union(r.afterLinks.keys).union(r.holds.keys).union(r.claimedBy.keys)
             lines.append("  Links tables (\"\(section)\"): \(r.linkRows) row\(r.linkRows == 1 ? "" : "s") read, links for \(linked.count) ID\(linked.count == 1 ? "" : "s")")
             let ids = Set(builds.map(\.id))
             let orphans = linked.filter { !ids.contains($0) }.sorted { (r.linkLines[$0] ?? 0) < (r.linkLines[$1] ?? 0) }
@@ -112,6 +120,7 @@ extension WorkflowCheck {
                 if let d = r.links[id], !d.isEmpty { s += " ← \(d.joined(separator: ", "))" }
                 if let a = r.afterLinks[id], !a.isEmpty { s += " after \(a.joined(separator: ", "))" }
                 if let h = r.holds[id] { s += " held: \(h)" }
+                if let by = r.claimedBy[id] { s += " claimed by \(by)" }
                 return s
             })
             if !orphans.isEmpty { ok = false }
@@ -126,10 +135,123 @@ extension WorkflowCheck {
                 }
             }
         }
+        if !c.readyRequires.isEmpty {
+            lines.append("")
+            lines.append("  Definition of ready: every build needs \(c.readyRequires.joined(separator: ", "))")
+            let unrefined = graph.builds.filter { $0.status?.condition("Ready")?.reason == "NotRefined" }
+            list("Not refined, so not ready (\(unrefined.count))", unrefined.map { "\($0.id) \($0.spec.title): \($0.status?.condition("Ready")?.message ?? "")" })
+        }
+        // Status is read only from a workflow description, so without one nothing is live here.
+        var stages: [Stage: Int] = [:]
+        for b in graph.builds { if let s = b.status?.stage { stages[s, default: 0] += 1 } }
+        if !stages.isEmpty {
+            lines.append("")
+            lines.append("  Stages: " + [Stage.backlog, .planned, .ready, .claimed, .inProgress, .inReview, .done, .dropped].compactMap { s in stages[s].map { "\($0) \(s.words)" } }.joined(separator: ", ")
+                + (c.workflow == nil ? " (status isn't read here, so nothing shows as started)" : ""))
+        }
+        let claimed = claimsSection(config: c, graph: graph, read: claimsRead, me: me, now: now)
+        if !claimed.lines.isEmpty {
+            lines.append("")
+            lines += claimed.lines
+            if !claimed.ok { ok = false }
+        }
         if !plan.skipped.isEmpty || !graph.unknown.isEmpty || !graph.cycles.isEmpty { ok = false }
         if !isRoadmap && !plan.duplicates.isEmpty { ok = false }
         let summary = builds.isEmpty ? (isRoadmap ? "plan 0 builds" : "plan ✗")
             : "plan \(builds.count) builds, \(links) links" + (orders == 0 ? "" : ", \(orders) orders") + (held == 0 ? "" : ", \(held) held")
         return Result(ok: ok, summary: summary, text: lines.joined(separator: "\n"))
+    }
+
+    /// The Claims part of the Plan section (from v0.2.22): where claims came from, who "me" is,
+    /// what was ignored, and claims with no work on them for longer than `staleAfterDays`. Stale
+    /// claims are a warning, never a failure.
+    static func claimsSection(
+        config c: RepoConfig, graph: BuildGraph, read: Swift.Result<Claims, RoadmapProblem>?, me: Identity, now: Date
+    ) -> (lines: [String], ok: Bool) {
+        let claimed = graph.builds.filter { $0.status?.claim != nil }
+        guard c.claims != nil || c.claimsProblem != nil || !claimed.isEmpty || !graph.unstarted.isEmpty else { return ([], true) }
+        var lines: [String] = []
+        var ok = true
+        let days = c.claims?.staleAfterDays ?? ClaimsSpec.defaultStaleAfterDays
+        if let p = c.claimsProblem {
+            lines.append("Claims")
+            lines.append("✗ claims in .chiefstew.json: \(p)")
+            ok = false
+        } else if let spec = c.claims {
+            switch read {
+            case .failure(let p)?:
+                lines.append("Claims · from \(spec.source.description)")
+                lines.append("✗ \(p.message)" + (p.hint.map { "\n  \($0)" } ?? ""))
+                ok = false
+            case .success(let r)?:
+                var from = spec.source.description
+                if case .file = spec.source { from += " on \(r.ref)" }
+                if r.fromOrigin { from += r.fetchedAt.map { " · as of the last fetch, \(Durations.ago(now.timeIntervalSince($0)))" } ?? " · as of the last fetch" }
+                lines.append("Claims · from \(from)" + (spec.columns == nil ? "" : " (a markdown table)"))
+                let nobody = r.entries.values.filter { $0.by == nil }.count
+                lines.append("\(r.skipped.isEmpty || r.read > 0 ? "✓" : "✗") \(r.read) line\(r.read == 1 ? "" : "s") read, for \(r.entries.count) build\(r.entries.count == 1 ? "" : "s")"
+                    + (nobody == 0 ? "" : " (\(nobody) say\(nobody == 1 ? "s" : "") nobody)")
+                    + (r.skipped.isEmpty ? "" : "; \(r.skipped.count) not read"))
+                // In a table, rows without an ID are ordinary; in JSON Lines, a bad line is a mistake.
+                if spec.columns == nil ? !r.skipped.isEmpty : r.read == 0 { ok = false }
+                func list(_ title: String, _ items: [String]) {
+                    guard !items.isEmpty else { return }
+                    lines.append("  \(title):")
+                    for i in items.prefix(20) { lines.append("    · \(i)") }
+                    if items.count > 20 { lines.append("    · …and \(items.count - 20) more") }
+                }
+                list("Not read", r.skipped.map { "line \($0.line): \($0.message)" })
+                list("Read, with a warning", r.warnings.map { "line \($0.line): \($0.message)" })
+            case nil: break
+            }
+        } else {
+            let sources = Set(claimed.compactMap { $0.status?.claim?.source })
+            let names = [(Claim.Source.plan, "the plan"), (.branch, "the branches")].filter { sources.contains($0.0) }.map(\.1)
+            lines.append("Claims · from " + (names.isEmpty ? "the plan" : names.joined(separator: " and ")))
+        }
+        let fromBranches = claimed.filter { $0.status?.claim?.source == .branch }.count
+        if c.claims != nil && fromBranches > 0 {
+            lines.append("  · \(fromBranches) more from the branches (whoever made the first commit of its own)")
+        }
+        lines.append("  You: \(me.description)" + (me.aliases.isEmpty ? " · claimed under another name too? chiefstew me add NAME" : ""))
+        let mine = claimed.filter { $0.status?.claim?.mine == true }.count
+        lines.append("  \(claimed.count) build\(claimed.count == 1 ? "" : "s") claimed: \(mine) yours, \(claimed.count - mine) others'")
+        if !graph.claimsNotInPlan.isEmpty {
+            let shown = graph.claimsNotInPlan.prefix(12).joined(separator: ", ")
+            lines.append("  · \(graph.claimsNotInPlan.count) claim\(graph.claimsNotInPlan.count == 1 ? " names a build" : "s name builds") not in the plan (ignored): \(shown)\(graph.claimsNotInPlan.count > 12 ? ", …" : "")")
+        }
+        if graph.claimsOnClosed > 0 {
+            lines.append("  · \(graph.claimsOnClosed) claim\(graph.claimsOnClosed == 1 ? " is" : "s are") on builds that are done, folded or dropped (ignored)")
+        }
+        if !graph.claimConflicts.isEmpty {
+            lines.append("  · The plan and the claims source disagree (the claims source wins):")
+            for x in graph.claimConflicts.prefix(20) {
+                lines.append("    \(x.build): the plan says \(x.plan), the claims source says \(x.claims ?? "nobody")")
+            }
+            if graph.claimConflicts.count > 20 { lines.append("    …and \(graph.claimConflicts.count - 20) more") }
+        }
+        // Whether a claimed build has work on it comes from status, which check reads only from
+        // a workflow description. Without one, "no branch" would be a guess.
+        let stale = c.workflow == nil ? [] : graph.staleClaims(after: days, now: now)
+        if c.workflow == nil && !graph.unstarted.isEmpty {
+            lines.append("  · Stale claims aren't listed: check reads status only from a workflow description, so it can't tell which claimed builds have work on them.")
+        }
+        if !stale.isEmpty {
+            lines.append("  ⚠ Claimed over \(days) day\(days == 1 ? "" : "s") ago, not started (\(stale.count)):")
+            for u in stale.prefix(20) {
+                let title = graph.build(u.build)?.spec.title ?? ""
+                let who = u.claim.map { $0.mine ? "you" : $0.by } ?? "no one named"
+                let age = u.since.map { Int(now.timeIntervalSince($0) / 86400) } ?? 0
+                let day = u.since.map { LooseDate.day($0) } ?? "?"
+                let work = u.branch.map { "\($0) has nothing of its own" } ?? "no branch"
+                lines.append("    \(u.build) \(title): \(who), since \(day) (\(age) days), \(work)")
+            }
+            if stale.count > 20 { lines.append("    …and \(stale.count - 20) more") }
+        }
+        let undated = graph.unstarted.filter { $0.since == nil }.count
+        if undated > 0, c.workflow != nil {
+            lines.append("  · \(undated) claim\(undated == 1 ? "" : "s") with no work on \(undated == 1 ? "it has" : "them have") no date, so \(undated == 1 ? "it" : "they") can't be aged")
+        }
+        return (lines, ok)
     }
 }

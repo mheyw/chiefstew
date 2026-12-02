@@ -104,6 +104,7 @@ Every field below says where to read:
 | `parked` | `state`: a regex on the state line | set aside: tagged parked, listed last, and doesn't need you |
 | `closed` | `state`: a regex on the state line | finished but not merged: needs you |
 | `merged` | `state`: a regex on the state line. Not with `folders`; needs `state` | merged, read from the main branch's copy of the build's state line (origin's default if fetched). For a squash merge after which main edits the same lines (a merge record, say), which git can't tie to the branch any more. A branch with a commit after main last wrote that line still counts as in flight. It also decides for a branch with no commits of its own (its tip already on main), which git alone can't tell from a merged one: a build just started from a commit on main, such as a claim, is in flight unless main's record says merged (from v0.2.21). |
+| `claimCommit` | `subject`: a regex on a commit's subject. Not with `folders` | for a repo that commits a claim on main before cutting a build's branch: when a branch has nothing of its own yet and its tip's subject matches, that commit is the claim. Its author is who has the build (status `claimedBy`) and its date is when (`claimedAt`), so the panel can say "claimed by kai 3 d ago" and `check` can age it. Without it, an empty branch names no one, since its tip is just main's last commit. (From v0.2.22.) |
 | `done` | `state`: a regex on the state line. Only with `folders` | finished: left out of status (a branch is finished when it's merged instead) |
 | `phases` | `list`: `"checkboxes"` (each `- [ ]`/`- [x]` line is a phase), or a regex applied per line with groups `n`, `name`, `done` (`x` or `true` means done), `started`, `doneAt`. Optional `skip: { "lane": "fast", "phases": [2, 3] }`: those phases are skipped on builds of that route. For several routes that skip the same phases, add `lanes`: `{ "lane": "fast", "lanes": ["fast", "tidy"], "phases": [2, 3] }` skips them on each route named in either key. `lanes` is an additive key: keep `lane`, which a copy older than `lanes` still needs and reads alone. | the phase dots. The first unfinished phase is active, or the one with a `started` time if your regex captures `started`. |
 | `gates` | `list`: a regex per line with groups `gate`, `status` (words like waiting/open/pending, or approved/passed/done), `at`; or `"checkboxes"` (unticked means waiting). Optional `phase` (gate → phase number), `artefact` (one path template, or gate → path), and `approve` (a command template using `{gate}`, `{num}`, `{slug}`). | gates. A waiting gate **needs you**, with the artefact to open (a read-only copy from git when the build isn't checked out) and the approve command to copy (Chief Stew never runs it). |
@@ -220,6 +221,8 @@ A plan says what each build depends on, so Chief Stew can tell what's **ready to
 - `columns.after`: an **order**, not a dependency: a cell listing the builds a row should start after, though nothing in it needs them (`020`). Read like `columns.depends` (several headers, the leading-ID rule), in row tables and in `depends.section` tables. A build ordered after an unfinished one isn't ready (`Ordered`), but isn't blocked either. An ID that's also a dependency stays a dependency, and a row's own ID is ignored. (From v0.2.18.)
 - `columns.hold`: a **hold**, for a build that shouldn't start yet for a reason that isn't another build: `waits for the provider's sandbox`, `a teammate's`. Any text in the cell holds the build and is shown as the reason; a blank cell, or one with only `—` or `-`, doesn't. It can name several headers, and it's read in row tables and in `depends.section` tables (a row's own hold comes first, then the links tables', joined with `; `). A held build isn't ready (`Held`), but isn't blocked; clear the cell when the reason is gone. (From v0.2.19.)
 - **Backlog**: builds that are planned but not yet placed. They're never ready and aren't blocked either; `chiefstew ready` counts them, and `chiefstew ready --backlog` lists them, so they can be triaged in bulk. Mark a whole group with `group.backlog` (a milestone stays backlog until it's opened), single rows with a `backlog` status rule, or a plan file's build with `"lifecycle": "backlog"`. (From v0.2.21.)
+- `columns.claimedBy`: who has taken the build on (`kai`, `sam@example.com`). A blank cell, or one with only `—` or `-`, is nobody. It can name several headers, and it's read in row tables and in `depends.section` tables (a row's own cell wins). Claims never change what's ready; they decide whose `chiefstew ready` lists it in. (From v0.2.22.)
+- `columns.labels`: cells to copy into each build's labels, label to header (`{ "size": "Size" }`), so a roadmap can meet a definition of ready. Row tables only; a blank or `—` cell is no label. (From v0.2.22.)
 - `columns.summary`: a cell with a line or two about the build.
 
 **2. A plan file**, for a repo without a roadmap, or whose plan should be data: `docs/plan.jsonl`, one `Build` per line, committed on the default branch.
@@ -235,17 +238,39 @@ A plan says what each build depends on, so Chief Stew can tell what's **ready to
 {"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"015"},"spec":{"title":"Coupons","hold":"waits for the provider's sandbox"}}
 ```
 
-`after` is an order, not a dependency: 014 doesn't need anything from 013, but should start after it. `hold` says why a build shouldn't start yet when the reason isn't another build: 015 waits on something outside the plan.
+`after` is an order, not a dependency: 014 doesn't need anything from 013, but should start after it. `hold` says why a build shouldn't start yet when the reason isn't another build: 015 waits on something outside the plan. A build can also say who has it: `"claimedBy": "kai", "claimedAt": "2026-11-20"` (from v0.2.22).
 
 **3. A plan command**, when the plan lives where only a program can read it: `"plan": { "command": ["./scripts/plan.sh"] }`, printing a `BuildList`. It must be read-only and stay off the network, like a status command.
+
+**Definition of ready.** (From v0.2.22.) Links say what a build waits for; a team often also wants a build written up before anyone picks it up. Say what it needs with `"ready": { "requires": ["summary", "labels.size"] }`: a build missing one isn't ready (`not refined: no summary`), and `check` lists them.
+
+**Stages.** (From v0.2.22.) Every build has a stage, like a column on a board: `backlog` → `planned` → `ready` → `claimed` → `inProgress` → `inReview` → `done` (or `dropped`). It's computed from the plan, the claims and status, so nothing extra is written down; `chiefstew plan` gives each build's, and `check` counts them.
+
+**Claims: who has what.** (From v0.2.22.) What's ready is the same for everyone; claims say who has taken a build on, so `chiefstew ready` lists the builds that are unclaimed or yours, and `chiefstew ready --everyone` lists them all, grouped by person. With no setup, whoever makes the first commit on a build's branch has it, and a branch with no commits of its own yet is claimed, not started. A repo that commits a claim before branching can say how to recognise one (`workflow.claimCommit`), and empty branches then say who and when. To claim a build before branching, say so in the plan (`spec.claimedBy`, `columns.claimedBy`); since claims change faster than the plan, a repo can keep them in a file of their own. JSON Lines is the format to prefer:
+
+```json5
+{ "v": 1, "plan": { "file": "docs/plan.jsonl" }, "claims": { "file": "docs/claims.jsonl" } }
+```
+
+```json
+{"build": "012", "by": "kai", "at": "2026-11-20"}
+{"build": "013", "by": "Sam Lee"}
+{"build": "012", "by": ""}
+```
+
+A later line replaces an earlier one, so the last line releases 012. A file that hands out build IDs says who created each build, not who has it: don't point `claims` at it. A repo that already keeps claims in a markdown table can point at it with `columns` instead: `"claims": { "file": "docs/claims.md", "columns": { "num": "#", "by": "Claimed by", "at": "Claimed" }, "unclaimed": "^(unassigned|tbd)$" }`. `unclaimed` names values that mean nobody. A program can print the lines instead: `"claims": { "command": ["./scripts/claims.sh"] }`, read-only and off the network like a status command. Every key is in the contract, § 4d.
+
+A claim is yours when it names your git name or email in that repo, or one of your aliases (`chiefstew me add NAME`, kept in Chief Stew's settings, never in the repo). `chiefstew me` shows who that is. `check` lists claims that have had no work on them for more than 14 days (`claims.staleAfterDays`), and a branch with nothing of its own yet shows in the panel as **claimed, not started**. Only a build that's ready and claimed, or has an empty branch, can go stale: one claimed early is waiting on the plan.
 
 With `plan` set, it's the source of builds even if there's a `roadmap` too. Check it:
 
 ```sh
 chiefstew check    # the Plan section: every build and its links; lines not read; unknown IDs; cycles
 chiefstew plan     # every build with its computed status and conditions (contract § 4d)
-chiefstew ready    # only the builds that can start now; on stderr, why each next build isn't, and the backlog's size
+chiefstew ready    # the builds that can start now, unclaimed or yours; on stderr, why each next build isn't, the backlog's size, and how many others have claimed
+chiefstew ready --everyone  # every build that can start now, grouped by person
 chiefstew ready --backlog   # the backlog's builds
+chiefstew me       # who "me" is for claims here
 ```
 
 Add `--worktree` to `check`, `plan` or `ready` to read the roadmap or plan file as it is on disk, uncommitted, instead of from the default branch: preview an edit before committing it. (From v0.2.21.)
@@ -254,4 +279,4 @@ Add `--worktree` to `check`, `plan` or `ready` to read the roadmap or plan file 
 
 ## Safety
 
-The engine only reads files inside the repo and its worktrees (256 KB at most each) and runs a fixed set of read-only git commands (`worktree list`, `for-each-ref`, `log`, `show`, `cat-file`, `ls-tree`, `rev-parse`, `symbolic-ref`, `config`, `remote`, `merge-base`, `merge-tree`, `diff`, `rev-list`) with `GIT_OPTIONAL_LOCKS=0`. Nothing from the repo is executed, with one exception the repo opts into: a `plan.command`, which `chiefstew check`, `plan` and `ready` run the way status commands run (contract § 6).
+The engine only reads files inside the repo and its worktrees (256 KB at most each) and runs a fixed set of read-only git commands (`worktree list`, `for-each-ref`, `log`, `show`, `cat-file`, `ls-tree`, `rev-parse`, `symbolic-ref`, `config`, `remote`, `merge-base`, `merge-tree`, `diff`, `rev-list`) with `GIT_OPTIONAL_LOCKS=0`. Nothing from the repo is executed, with two exceptions the repo opts into: a `plan.command` and a `claims.command`, which `chiefstew check`, `plan` and `ready` run the way status commands run (contract § 6), as does the Add Repo wizard's live check. The app never polls a claims command.

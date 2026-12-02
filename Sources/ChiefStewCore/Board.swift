@@ -105,6 +105,11 @@ public struct BuildCard: Sendable, Equatable, Identifiable {
     public var mine: Bool?
     /// Agent sessions matched to this build (contract § 3.3), working or not.
     public var agentCount: Int = 0
+    /// The branch has nothing of its own yet, only its claim (status `started: false`).
+    public var notStarted: Bool = false
+    /// Who claimed it and when, when status knows (a claim commit).
+    public var claimedBy: String?
+    public var claimedAt: Date?
 
     /// Elapsed against the budget, for a build that has one, has started, and is neither parked
     /// nor closed (a closed build's clock has stopped, and Chief Stew doesn't know when).
@@ -248,6 +253,9 @@ public struct Board: Sendable, Equatable {
     /// A teammate's build that's closed but not merged: worth knowing, not yours to act on.
     public var team: [NeedsItem] = []
     public var inProgress: [BuildCard] = []
+    /// Builds claimed but not started (a branch with nothing of its own, no agent on it):
+    /// listed apart from builds with work on them, quieter.
+    public var claimed: [BuildCard] = []
     /// Agents working in a repo but not on one build: shown under In progress, after the builds.
     public var agentsWorking: [RepoAgents] = []
     public var leftBehind: [LeftItem] = []
@@ -416,7 +424,9 @@ extension Board {
                         session: agent.session))
                 needBuilds.insert(id)
             }
-            if !needBuilds.contains(id) { board.inProgress.append(card) }
+            if !needBuilds.contains(id) {
+                if card.notStarted && agents.isEmpty { board.claimed.append(card) } else { board.inProgress.append(card) }
+            }
         }
         // Working sessions no build card carries (a branch repo's main checkout, or a folder repo
         // with nothing in flight), per registered repo. Only Claude Code's own session list can
@@ -572,7 +582,8 @@ extension Board {
             onlyOnOrigin: row.onlyOnOrigin == true, fetchedAt: repo.status?.fetchedAt,
             workingSessions: (ownBusy + sharedBusy).sorted { $0.lastEventAt > $1.lastEventAt }.map(\.session),
             agentWorking: busy > 0 || !sharedBusy.isEmpty,
-            repoPath: repo.path, budget: row.budget, mine: row.mine, agentCount: agents.count)
+            repoPath: repo.path, budget: row.budget, mine: row.mine, agentCount: agents.count,
+            notStarted: row.started == false, claimedBy: row.claimedBy, claimedAt: row.claimedAt)
     }
 
     /// `folder · branch · reason`: the folder relative to the repo, or its own name when it sits

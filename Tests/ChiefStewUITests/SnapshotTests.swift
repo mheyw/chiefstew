@@ -121,6 +121,7 @@ let states: [(String, Board)] = [
     ("10-sweep-failed", sweepFailed()),
     ("11-teammates", teammates()),
     ("12-folder-builds", folderBuilds()),
+    ("13-claimed-not-started", claimedNotStarted()),
 ]
 
 /// A repo whose builds are folders on one checkout: the build shows its title and folder, and
@@ -143,6 +144,23 @@ func folderBuilds() -> Board {
 }
 
 /// A teammate's build closed but not merged, and one of yours known only from origin.
+/// Two builds claimed but not started (a branch with nothing of its own), apart from one with work.
+func claimedNotStarted() -> Board {
+    var local = BuildRow(num: "182", slug: "gift_wrap", branch: "build/182-gift-wrap", state: "", lastCommitAt: ago(60 * 26))
+    local.started = false
+    var remote = BuildRow(num: "183", slug: "coupons", branch: "build/183-coupons", state: "", lastCommitAt: ago(60 * 24 * 9))
+    remote.started = false
+    remote.onlyOnOrigin = true
+    remote.branchURL = "https://github.com/acme/my-app/tree/build/183-coupons"
+    // A repo that commits claims (workflow.claimCommit): who, and when.
+    remote.claimedBy = "Kai"
+    remote.claimedAt = ago(60 * 24 * 9)
+    remote.mine = false
+    var report = StatusReport(builds: [b173, local, remote])
+    report.fetchedAt = ago(12)
+    return Board.make(repos: [RepoSnapshot(path: repo, status: report, statusAt: ago(0.2))], agents: [], now: now)
+}
+
 func teammates() -> Board {
     var theirs = BuildRow(
         num: "181", slug: "editor_tidy", branch: "build/181-editor-tidy", state: "Closed 2026-10-03",
@@ -219,10 +237,11 @@ let outDir: URL = {
         titles == [
             nil, "173 Implement 6/11 +1", "3 need you", "173 Implement 6/11", "173 Implement 6/11",
             nil, nil, nil, "173 Implement 6/11", "173 Implement 6/11", "173 Implement 6/11 +1",
-            "R07 Requirements",
+            // Claimed, not started: never in the menu bar.
+            "R07 Requirements", "173 Implement 6/11",
         ])
     #expect(
-        states.map { $0.1.menu.warning } == [false, false, false, true, true, false, false, true, false, false, false, false])
+        states.map { $0.1.menu.warning } == [false, false, false, true, true, false, false, true, false, false, false, false, false])
 }
 
 @Test func approveCommandIsSelfContained() {

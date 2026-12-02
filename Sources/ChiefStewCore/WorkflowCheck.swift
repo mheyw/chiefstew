@@ -18,7 +18,7 @@ public enum WorkflowCheck {
     public static func run(
         repo: String, file: String? = nil,
         client: StatusClient = StatusClient(node: nil, environment: ProcessInfo.processInfo.environment),
-        worktree: Bool = false
+        worktree: Bool = false, aliases: [String] = [], now: Date = Date()
     ) -> Result {
         let repo = PathMatch.normalize(repo)
         let config = RepoConfig.load(repo: repo, file: file).map { c -> RepoConfig in
@@ -42,10 +42,17 @@ public enum WorkflowCheck {
             result.ok = result.ok && r.ok
         }
         if PlanReader.configured(c) {
-            let p = plan(repo: repo, config: c, client: client, report: result.report)
+            let p = plan(repo: repo, config: c, client: client, report: result.report, aliases: aliases, now: now)
             if !p.text.isEmpty { result.text += "\n\n" + p.text }
             if !p.summary.isEmpty { result.summary += " · " + p.summary }
             result.ok = result.ok && p.ok
+        }
+        // The Plan section reports claims; when there's no plan to read, say so here.
+        if let p = c.claimsProblem, !result.text.contains("claims in .chiefstew.json") {
+            result.text += "\n\n✗ claims in .chiefstew.json: \(p)"
+            result.ok = false
+        } else if c.claims != nil, !PlanReader.configured(c) {
+            result.text += "\n\n⚠ claims is set, but there's no plan or roadmap for it to apply to (docs/workflow.md § Plan)."
         }
         return result
     }

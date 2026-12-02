@@ -165,7 +165,7 @@ Status knows nothing about agent sessions, so Chief Stew keeps a small per-`sess
 - `sweep` and `name` are optional.
 - `id` (optional) is the repo's stable ID, a slug such as `my-app` (letters, digits, `.`, `_`, `-`). It defaults to the repo folder's name. Unlike `name` (shown to people), it names the repo in `chiefstew plan` output and in links from other repos (§4d). An invalid `id` is reported by `chiefstew check` and the folder's name is used.
 - Use `workflow` or `status`, not both.
-- `roadmap` (optional) can sit alongside either, or neither (§4c). So can `plan` (§4d).
+- `roadmap` (optional) can sit alongside either, or neither (§4c). So can `plan`, `claims` and `ready` (§4d; `claims` and `ready` from v0.2.22).
 - No `.chiefstew.json`: the repo is watched for **agents only**.
 
 **Commands must be read-only.** No network (no `git fetch`), no writes, no locks. Chief Stew sets `GIT_OPTIONAL_LOCKS=0` and `NO_COLOR=1`, and kills a status call after 20 s and a sweep after 60 s.
@@ -234,6 +234,9 @@ The status command prints one JSON object to stdout and nothing else:
 | `title` | no | The build's name, shown after `num` in place of `slug`. |
 | `folder` | no | The build's own folder, when the build is a folder inside a checkout that other builds share rather than a checkout of its own. Agent sessions in the shared checkout aren't matched to it (§ 3.3); one in this folder is. "Open folder" opens it. |
 | `changedAt` | no | The newest change to the build's files, committed or not, when it's later than `lastCommitAt`. Used for its last activity. |
+| `started` | no | `false`: the build has nothing of its own yet, only its claim (a branch with no commits beyond main and, if it's checked out, no uncommitted changes to tracked files). Shown under **Claimed, not started**, apart from builds with work on them, unless an agent is on it. Leave it out otherwise. The built-in engine sets it for branch builds. (From v0.2.22.) |
+| `claimedBy` | no | Who claimed the build. The built-in engine gives the author of the branch's first commit of its own. For a branch with nothing of its own, whose tip is only main's, it gives it only when the tip is a claim commit (`workflow.claimCommit`, [workflow.md](workflow.md)), and then `mine` says whether that commit's author is this clone's git user. A status command can set it whenever it knows. (From v0.2.22.) |
+| `claimedAt` | no | When it was claimed (ISO 8601), when status knows: the claim commit's date. It dates the claim for stale claims. (From v0.2.22.) |
 | `budget` | no | `{ "hours": 2, "label": "L" }`: how long the build is meant to take, wall clock from its first phase's start. Shown as elapsed against it (`L · 1h 10m of 2h`, then `over by 35 min`), except for a parked or closed build. Once one of yours is over, it gets one quiet notice. `label` is optional. |
 
 Anything optional can be left out: a row with only the required fields still shows. A row that fails to decode is skipped and counted, and never takes down the rest.
@@ -302,6 +305,8 @@ With both `plan` and `roadmap`, `plan` is the source of builds (`check` says so)
 | `spec.dependsOn` | no | IDs of builds in this repo that must be done first. `other-id:012` names a build in the repo whose `id` is `other-id`; links to other repos are reported but not followed yet. |
 | `spec.after` | no | An order, not a dependency: builds this one should start after, though nothing in it needs them. Same ID forms as `dependsOn`; an ID in both is a dependency. (From v0.2.18.) |
 | `spec.hold` | no | Why the build shouldn't start yet, for a reason that isn't another build: a trigger outside the plan, someone else's build. Text with no letter or digit (`—`) is no hold. A held build isn't `Ready`, but isn't `Blocked`. (From v0.2.19.) |
+| `spec.claimedBy` | no | Who has taken the build on: a name, a login or an email. Text with no letter or digit is nobody. A claims source wins over it (below). Claims never change `Ready`. (From v0.2.22.) |
+| `spec.claimedAt` | no | When it was claimed: ISO 8601 or `YYYY-MM-DD`. Used to find stale claims. (From v0.2.22.) |
 
 A line or item that isn't a valid `Build` is skipped with its reason; it never stops the rest. If an ID appears twice, the first wins. Any `status` in the input is ignored. Order is meaningful: it's the plan's order everywhere builds are listed.
 
@@ -338,13 +343,29 @@ A plan command prints one, and `chiefstew plan` and `chiefstew ready` print one:
 - `agents`: agent sessions Chief Stew has seen on the build (§3.3). Left out when Chief Stew isn't installed.
 - `unlocks`: the builds that depend on this one: `dependsOn` read backwards.
 - `followedBy`: the builds ordered after this one: `after` read backwards. Left out when there are none. (From v0.2.18.)
+- `claim`: who has the build, when someone does: `{"by": "kai", "at": "2026-11-20", "source": "claims", "mine": false}`. `source` is `claims`, `plan` or `branch` (status `claimedBy`, §4b); `at` is left out when the source doesn't say; `mine` is whether `by` names you (see Claims). Left out for unclaimed builds and for builds that are done, folded or dropped. (From v0.2.22.)
+- `started`: `false` for a live build whose status row says `started: false` (§4b): claimed, not started. Its `Ready` message is then "claimed, not started". Left out otherwise. (From v0.2.22.)
+- `stage`: the build's swimlane, the first that applies (from v0.2.22):
+
+  | `stage` | When |
+  |---|---|
+  | `done` | done or folded, and not live |
+  | `dropped` | dropped, and not live |
+  | `inReview` | live, with a gate waiting |
+  | `claimed` | taken on, not started: live with nothing of its own yet (`started: false`), or `Ready` and claimed |
+  | `inProgress` | live |
+  | `ready` | `Ready`, and nobody has it |
+  | `backlog` | in the backlog |
+  | `planned` | everything else: written down, not ready yet |
+
+  A build claimed before it's ready stays `planned` (or `backlog`); its `claim` still says who has it. `check` counts builds per stage.
 - A dependency is **satisfied** when it's `done` or `folded` and not live. An order (`after`) is **kept** once the build before is `done`, `folded` or `dropped` and not live: a dropped build leaves nothing to wait for.
 
 Conditions follow KRM: `type`, `status` (`True`, `False` or `Unknown`), a CamelCase `reason` and a `message`. They come only from stated links, never from prose or order.
 
 | Type | Given for | `True` when |
 |---|---|---|
-| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next` (not `backlog`), it's in no cycle (of dependencies and orders), it isn't held, every dependency is satisfied, and every order is kept |
+| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next` (not `backlog`), it's in no cycle (of dependencies and orders), it isn't held, it meets the repo's definition of ready (if any), every dependency is satisfied, and every order is kept |
 | `Blocked` | every build | a dependency in this repo isn't satisfied |
 | `NeedsReview` | live builds | a gate is waiting |
 
@@ -358,17 +379,78 @@ The first reason that applies is the one given:
 | 4. `Lifecycle` (`False`): marked `active` in the plan but status doesn't report it, or `backlog` | 4. `UnknownDependency` (`Unknown`): a dependency isn't in the plan or status |
 | 5. `Cycle` (`False`): it depends on itself through others | 5. `OtherRepo` (`Unknown`): a dependency is in another repo |
 | 6. `Held` (`False`): `spec.hold` says why; the message is `held: ` and its text | 6. `NoDependencies` or `DependenciesDone` (`False`) |
-| 7. `DependsOn` or `DependencyDropped` (`False`), as `Blocked` | |
-| 8. `Ordered` (`False`): ordered after a build that isn't finished | |
-| 9. `UnknownDependency` or `OtherRepo` (`Unknown`), as `Blocked` | |
-| 10. `UnknownOrder` or `OtherRepo` (`Unknown`): ordered after a build that isn't in the plan or status, or is in another repo | |
-| 11. `NoDependencies` or `DependenciesDone` (`True`) | |
+| 7. `NotRefined` (`False`): it misses the repo's definition of ready; the message lists what, e.g. `not refined: no summary, no labels.size` | |
+| 8. `DependsOn` or `DependencyDropped` (`False`), as `Blocked` | |
+| 9. `Ordered` (`False`): ordered after a build that isn't finished | |
+| 10. `UnknownDependency` or `OtherRepo` (`Unknown`), as `Blocked` | |
+| 11. `UnknownOrder` or `OtherRepo` (`Unknown`): ordered after a build that isn't in the plan or status, or is in another repo | |
+| 12. `NoDependencies` or `DependenciesDone` (`True`) | |
 
-`Blocked` comes from dependencies alone: an order or a hold says "not yet", not "can't". (`Ordered` and `UnknownOrder` are from v0.2.18, `Held` from v0.2.19.)
+`Blocked` comes from dependencies alone: an order, a hold or a missing field says "not yet", not "can't". (`Ordered` and `UnknownOrder` are from v0.2.18, `Held` from v0.2.19, `NotRefined` from v0.2.22.)
+
+#### Definition of ready
+
+A repo can say what a build must have, beyond its links, before it's `Ready`: `"ready": { "requires": ["summary", "labels.size"] }` in `.chiefstew.json`. Each entry is a field that must be present and not blank: `summary`, `labels.<key>` or `annotations.<key>`. A roadmap gives its builds labels with `roadmap.columns.labels` (`{ "size": "Size" }`: label to header, read in row tables). A build missing one isn't `Ready` (`NotRefined`), but isn't `Blocked`. An entry this copy doesn't know is ignored and reported by `check`, so a newer criterion never holds every build back on an older copy. `check` lists the builds that aren't refined. (From v0.2.22.)
 
 `NeedsReview` is `GateWaiting` (`True`) or `NoGateWaiting` (`False`).
 
-`chiefstew ready` prints the builds whose `Ready` is `True`, in plan order (`--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready and how many are in the backlog; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
+`chiefstew ready` prints the builds whose `Ready` is `True` that are unclaimed or yours, in plan order (`--everyone`: every ready build, from v0.2.22; `--all`: every registered repo; `--backlog`: the backlog's builds instead, from v0.2.21). On stderr, for a person, it says why each build marked `next` isn't ready, how many are in the backlog, and how many ready builds others have claimed; stdout is only the `BuildList`. `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
+
+#### Claims
+
+`Ready` is a fact about the plan, the same for everyone. Claims are a layer over it: who has taken a build on, so `chiefstew ready` can show each person the builds that are theirs to pick up. (From v0.2.22.)
+
+A claim comes from one of three places, in the order they win:
+
+1. A **claims source** of its own (below), since claims change faster than the plan. It wins for every build it names, even to say nobody has it.
+2. The plan: `spec.claimedBy`, or a roadmap's `columns.claimedBy`. `check` lists where it and the claims source disagree.
+3. The **branch**: status `claimedBy` and `claimedAt` (§4b). The built-in engine gives `claimedBy` once a branch has a commit of its own, with no setup. A branch with nothing of its own yet is in the `claimed` stage, but names no one unless the repo commits claims and says how to recognise one (`workflow.claimCommit`), or a claims source, the plan or a status command names someone.
+
+Like an issue tracker's reporter and assignee, who created a build and who has it are different things. A file that allocates IDs (who took each number) records the first, so it isn't a claims source.
+
+```json5
+{
+  "v": 1,
+  "plan": { "file": "docs/plan.jsonl" },
+  "claims": { "file": "docs/claims.jsonl" },            // or "command": ["./scripts/claims.sh"]
+}
+```
+
+| Key | | |
+|---|---|---|
+| `claims.file` | one of these | JSON Lines, one claim per line, read from git like a plan file (on the roadmap's branch, 256 KB at most; `--worktree` reads it on disk). Or a markdown table, with `columns`. |
+| `claims.command` | | An argv list printing the same JSON Lines. It follows §4a and §6: read-only, no network, the status environment, killed after 20 s. |
+| `claims.columns` | for a table | `{ "num": "#", "by": "Claimed by", "at": "Claimed" }`: the headers of the ID, claimed-by and (optional) date columns. Every table with the first two is read; rows without an ID are skipped. The date is the first `YYYY-MM-DD` in its cell. |
+| `claims.unclaimed` | no | A regex (case-insensitive) on the claimed-by text: values that mean nobody, e.g. `"^(unassigned|tbd)$"`. A blank cell, or one with only `—` or `-`, is always nobody. |
+| `claims.staleAfterDays` | no | Default 14. See stale claims, below. |
+
+A claim line:
+
+```json
+{"build": "013", "by": "kai", "at": "2026-11-20"}
+```
+
+- `build` (required) is a build's ID; `by` (required) is who has it, and `""` says nobody, which releases a claim the plan makes; `at` (optional) is ISO 8601 or `YYYY-MM-DD`.
+- A later line for the same build replaces an earlier one, so an append-only file can reassign or release a build.
+- A line that isn't a claim is skipped with its reason. Claims on builds that are done, folded or dropped, and claims naming IDs that aren't in the plan, are ignored and counted by `check`; neither fails it.
+- The claims source is read only by `chiefstew plan`, `ready` and `check` (and so by the Add Repo wizard's live check, which runs `check`). The app never polls it.
+
+**Who "me" is:** the repo's git `user.name` and `user.email`, the login in a GitHub noreply email (`123+sam-l@users.noreply.github.com` is `sam-l`), and the person's aliases. Aliases are Chief Stew's own setting, one list for every repo and never written to a repo: `chiefstew me add NAME`, or Settings → Claims. `chiefstew me` shows who "me" is in a repo. `by` matches when, trimmed, compared case-insensitively and without a leading `@`, it's one of those, or it's `Name <email>` with either part one of those. With no git identity, no claim is yours, and `ready` says so.
+
+**`chiefstew ready`** lists the ready builds that are unclaimed or yours. `--everyone` lists every ready build: yours, then the unclaimed, then each other person's (by name, alphabetically), each in plan order, with each item's `status.claim` saying whose it is. On stderr it groups them for a person:
+
+```
+Yours (1): 014 Gift wrap
+Unclaimed (1): 015 Coupons
+ana (2): 013 Saved cards, 017 Wallets
+kai (1): 012 Checkout flow
+```
+
+Without `--everyone`, stderr says how many ready builds others have claimed (`3 ready builds are claimed by others (ana 2, kai 1): chiefstew ready --everyone lists them.`). `--backlog` lists the backlog for everyone. With no claims anywhere, `ready` lists the same builds as before.
+
+**Claimed, not started:** a branch with nothing of its own yet (status `started: false`, §4b) is listed apart from builds with work on it. It only shows where such a branch is in flight at all: a repo with a `merged` rule, or a checked-out branch, since to git alone a branch with no commits of its own looks merged.
+
+**Stale claims:** for a repo with a `workflow` description (whose status `check` reads), `check`'s Claims section lists builds in the `claimed` stage for longer than `staleAfterDays`: taken on (ready and claimed, or a branch with nothing of its own) but not started. A build claimed before it's ready is waiting on the plan, not its claimant, so it never goes stale. The age is from the claim's `at` (for a branch claim, status `claimedAt`); a branch's last commit can't date it (an empty branch's is main's), so a claim without one can't be aged and is only counted. Stale claims are a warning and never fail `check`. Twenty are listed, then a count.
 
 ## 5. Sweep (optional)
 

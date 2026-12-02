@@ -90,12 +90,32 @@ struct GitReader: Sendable {
         return String(merged) == tree
     }
 
-    /// Who wrote the build's own commits (those not on `base`): the newest author's name, and
-    /// every author's email, lowercased.
-    func authors(_ ref: String, since base: String) -> (latest: String?, emails: Set<String>) {
+    /// Who wrote the build's own commits (those not on `base`): the newest author's name, the
+    /// first's (of the newest 500), and every author's email, lowercased.
+    func authors(_ ref: String, since base: String) -> (latest: String?, first: String?, emails: Set<String>) {
         let rows = lines(["log", "--no-merges", "-n", "500", "--format=%ae%x00%an", "\(base)..\(ref)"])
             .map { $0.components(separatedBy: "\u{0}") }
-        return (rows.first.flatMap { $0.count > 1 ? $0[1] : nil }, Set(rows.map { $0[0].lowercased() }))
+        func name(_ r: [String]?) -> String? { r.flatMap { $0.count > 1 ? $0[1] : nil } }
+        return (name(rows.first), name(rows.last), Set(rows.map { $0[0].lowercased() }))
+    }
+
+
+    /// A ref's tip commit: subject, author name, author email (lowercased) and author date.
+    func tipCommit(_ ref: String) -> (subject: String, name: String, email: String, date: Date)? {
+        guard let out = run(["log", "-1", "--format=%s%x00%an%x00%ae%x00%aI", ref])?.trimmingCharacters(in: .whitespacesAndNewlines) else { return nil }
+        let p = out.components(separatedBy: "\u{0}")
+        guard p.count == 4, let date = LooseDate.parse(p[3]) else { return nil }
+        return (p[0], p[1], p[2].lowercased(), date)
+    }
+
+    /// Commits on `ref` that aren't on `base`; nil when git can't say.
+    func commitsAhead(_ ref: String, of base: String) -> Int? {
+        run(["rev-list", "--count", "\(base)..\(ref)"]).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) }
+    }
+
+    /// A checkout with no uncommitted changes to tracked files (`git diff --quiet HEAD`).
+    func isClean(worktree: String) -> Bool {
+        GitReader(repo: worktree).run(["diff", "--quiet", "HEAD"]) != nil
     }
 
     func userEmail() -> String? {
@@ -425,10 +445,25 @@ public struct WorkflowEngine: Sendable {
         if c.ref != main {
             let authors = git.authors(c.ref, since: upstream ?? main)
             row.author = authors.latest
+            row.claimedBy = authors.first
             // Yours if you wrote any of its commits; unknown without a git identity.
             if let me = who.me, !authors.emails.isEmpty { row.mine = authors.emails.contains(me) }
         }
         if c.ref.hasPrefix("origin/") { row.onlyOnOrigin = true }
+        // Claimed, not started: a branch with nothing of its own yet, only its claim. Folder
+        // builds share a checkout, so they're never judged this way.
+        if !isFolder, c.ref != main, git.commitsAhead(c.ref, of: upstream ?? main) == 0,
+            c.worktree.map({ git.isClean(worktree: $0) }) ?? true
+        {
+            // Its tip is a commit on main, which says nothing about who cut the branch or when,
+            // unless the repo commits a claim before branching and says how to know one.
+            row.started = false
+            if let re = spec.claimCommit, let tip = git.tipCommit(c.ref), Self.matches(re, tip.subject) {
+                row.claimedBy = tip.name
+                row.claimedAt = tip.date
+                if let me = who.me { row.mine = tip.email == me }
+            }
+        }
         row.branchURL = who.origin.flatMap { Self.branchURL(origin: $0, branch: c.branch, resolve: GitReader.sshHost) }
         if !c.extraWorktrees.isEmpty {
             note("checkouts", true, "also worked on in " + c.extraWorktrees.map { PathMatch.relative($0, to: repo) }.joined(separator: ", "))

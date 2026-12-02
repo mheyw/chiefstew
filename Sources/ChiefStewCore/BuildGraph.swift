@@ -31,6 +31,35 @@ public struct BuildGraph: Sendable, Equatable {
     /// Links between builds in this repo.
     public var edges: [Link] = []
 
+    /// A build where the plan and the claims source name different people (the source wins).
+    public struct ClaimConflict: Sendable, Equatable {
+        public var build: String
+        public var plan: String
+        /// Nil: the source says nobody.
+        public var claims: String?
+    }
+
+    /// A claim with no work on it (no branch, or a branch with nothing of its own yet). A
+    /// branch with nothing of its own is a claim in itself, so it's here even when no one is named.
+    public struct Unstarted: Sendable, Equatable {
+        public var build: String
+        public var claim: Claim?
+        /// When it was claimed: its `at`, else the branch's last commit (the claim's own). Nil
+        /// when neither says.
+        public var since: Date?
+        /// The branch, when there is one.
+        public var branch: String?
+    }
+
+    public var claimConflicts: [ClaimConflict] = []
+    /// Claims source entries for IDs that are neither in the plan nor live: ignored.
+    public var claimsNotInPlan: [String] = []
+    /// Claims on builds that are done, folded or dropped: ignored.
+    public var claimsOnClosed = 0
+    /// Builds in the `claimed` stage (taken on, not started), in plan order: `check` lists those
+    /// claimed longer ago than `claims.staleAfterDays`.
+    public var unstarted: [Unstarted] = []
+
     public func build(_ id: String) -> Build? { builds.first { $0.id == id } }
 
     /// Builds whose `Ready` is `True`, in plan order.
@@ -41,6 +70,61 @@ public struct BuildGraph: Sendable, Equatable {
     /// What `chiefstew ready` says on stderr after the list, for a person reading it: how many
     /// builds wait in the backlog, and why each build marked next isn't ready. Empty when
     /// there's nothing to say.
+    /// What `chiefstew ready` lists: the ready builds that are unclaimed or mine. With
+    /// `everyone`, every ready build: mine, then unclaimed, then each other person's
+    /// (alphabetically), each in plan order.
+    public func ready(everyone: Bool) -> [Build] {
+        guard everyone else { return ready.filter { $0.status?.claim.map(\.mine) ?? true } }
+        func key(_ b: Build) -> (Int, String) {
+            guard let c = b.status?.claim else { return (1, "") }
+            return c.mine ? (0, "") : (2, Identity.person(c.by))
+        }
+        return ready.enumerated().sorted { a, b in
+            let (ka, kb) = (key(a.element), key(b.element))
+            return ka != kb ? ka < kb : a.offset < b.offset
+        }.map(\.element)
+    }
+
+    /// For a person, on stderr: with `everyone`, the ready builds grouped by person; without,
+    /// how many ready builds others have claimed. Empty when no ready build is claimed.
+    public func claimNotes(everyone: Bool, me: Identity?, repoLabel: String? = nil) -> [String] {
+        let prefix = repoLabel.map { "\($0): " } ?? ""
+        let claimed = ready.filter { $0.status?.claim != nil }
+        guard !claimed.isEmpty else { return [] }
+        var out: [String] = []
+        if me?.isEmpty ?? true {
+            out.append("\(prefix)No git identity here (user.name, user.email), so no claim counts as yours.")
+        }
+        // Each other person, by first appearance, under the name as first written.
+        var people: [(key: String, name: String, builds: [Build])] = []
+        for b in ready(everyone: true) {
+            guard let c = b.status?.claim, !c.mine else { continue }
+            let k = Identity.person(c.by)
+            if let i = people.firstIndex(where: { $0.key == k }) { people[i].builds.append(b) } else { people.append((k, c.by, [b])) }
+        }
+        if everyone {
+            func line(_ title: String, _ list: [Build]) {
+                guard !list.isEmpty else { return }
+                let shown = list.prefix(10).map { "\($0.id) \($0.spec.title)" }.joined(separator: ", ")
+                out.append("\(prefix)\(title) (\(list.count)): \(shown)\(list.count > 10 ? ", …" : "")")
+            }
+            line("Yours", ready.filter { $0.status?.claim?.mine == true })
+            line("Unclaimed", ready.filter { $0.status?.claim == nil })
+            for p in people { line(p.name, p.builds) }
+        } else if !people.isEmpty {
+            let n = people.reduce(0) { $0 + $1.builds.count }
+            let who = people.map { "\($0.name) \($0.builds.count)" }.joined(separator: ", ")
+            out.append("\(prefix)\(n) ready build\(n == 1 ? " is" : "s are") claimed by others (\(who)): chiefstew ready --everyone lists \(n == 1 ? "it" : "them").")
+        }
+        return out
+    }
+
+    /// Unstarted claims older than `days`, oldest first. Claims with no date aren't listed.
+    public func staleClaims(after days: Int, now: Date = Date()) -> [Unstarted] {
+        unstarted.filter { u in u.since.map { now.timeIntervalSince($0) > Double(days) * 86400 } ?? false }
+            .sorted { ($0.since ?? now) < ($1.since ?? now) }
+    }
+
     public func readyNotes(repoLabel: String? = nil) -> [String] {
         let prefix = repoLabel.map { "\($0): " } ?? ""
         var out: [String] = []
@@ -62,7 +146,13 @@ public struct BuildGraph: Sendable, Equatable {
     ///   - snapshot: the repo's status. With no status and a `statusError`, nothing can be
     ///     called ready: `Ready` is `Unknown` (`StatusUnavailable`).
     ///   - board: for agent counts; nil leaves `agents` out (Chief Stew isn't installed).
-    public static func make(plan: Plan?, repoID: String, snapshot: RepoSnapshot, board: Board? = nil) -> BuildGraph {
+    ///   - claims: the claims source, when the repo has one; it wins over `spec.claimedBy`.
+    ///   - me: who "me" is, to mark claims `mine`.
+    ///   - requires: the repo's definition of ready (`ready.requires`).
+    public static func make(
+        plan: Plan?, repoID: String, snapshot: RepoSnapshot, board: Board? = nil, claims: Claims? = nil, me: Identity? = nil,
+        requires: [String] = []
+    ) -> BuildGraph {
         var graph = BuildGraph(repoID: repoID, builds: plan?.builds ?? [])
 
         // What's live: one entry per build ID, preferring the row whose branch carries the ID
@@ -83,7 +173,7 @@ public struct BuildGraph: Sendable, Equatable {
         }
         let cards = board.map { b in
             Dictionary(
-                (b.needsYou.compactMap(\.card) + b.inProgress + b.team.compactMap(\.card)).map { ($0.id, $0) },
+                (b.needsYou.compactMap(\.card) + b.inProgress + b.claimed + b.team.compactMap(\.card)).map { ($0.id, $0) },
                 uniquingKeysWith: { a, _ in a })
         }
 
@@ -191,7 +281,8 @@ public struct BuildGraph: Sendable, Equatable {
                 ready = .init(type: "Ready", status: .false, reason: "Lifecycle", message: b.spec.note.map { "\(what): \($0)" } ?? what)
             } else if let row {
                 ready = .init(type: "Ready", status: .false, reason: "Live",
-                    message: row.state.isEmpty ? "in progress" : "in progress: \(row.state)")
+                    message: row.started == false ? "claimed, not started"
+                        : row.state.isEmpty ? "in progress" : "in progress: \(row.state)")
             } else if statusUnavailable {
                 ready = .init(type: "Ready", status: .unknown, reason: "StatusUnavailable",
                     message: "status couldn't be read, so what's in progress isn't known")
@@ -205,6 +296,9 @@ public struct BuildGraph: Sendable, Equatable {
                     message: "in a cycle: " + (cycle + [cycle[0]]).joined(separator: " → "))
             } else if let hold = b.spec.hold {
                 ready = .init(type: "Ready", status: .false, reason: "Held", message: "held: \(hold)")
+            } else if case let missing = ReadyCriteria.missing(requires, b), !missing.isEmpty {
+                ready = .init(type: "Ready", status: .false, reason: "NotRefined",
+                    message: "not refined: " + missing.map { "no \($0)" }.joined(separator: ", "))
             } else if blocked.status == .true {
                 ready = .init(type: "Ready", status: .false, reason: blocked.reason, message: "waits for \(list(blocking))")
             } else if !pendingOrder.isEmpty {
@@ -230,11 +324,66 @@ public struct BuildGraph: Sendable, Equatable {
                     : .init(type: "NeedsReview", status: .true, reason: "GateWaiting",
                         message: waiting.map { "\($0.title) gate waiting" }.joined(separator: ", ")))
             }
+            // Claims: a layer over Ready, never part of it. The source wins over the plan.
+            if let row, row.started == false { status.started = false }
+            var claim: Claim?
+            if let e = claims?.entries[id] {
+                if let by = e.by { claim = Claim(by: by, at: e.at, source: .claims) }
+                if let p = b.spec.claimedBy, e.by.map({ Identity.person($0) }) != Identity.person(p) {
+                    graph.claimConflicts.append(.init(build: id, plan: p, claims: e.by))
+                }
+            } else if let by = b.spec.claimedBy {
+                claim = Claim(by: by, at: b.spec.claimedAt, source: .plan)
+            } else if let by = row?.claimedBy {
+                // Whoever cut the branch (its claim commit, or its first commit of its own).
+                claim = Claim(by: by, at: row?.claimedAt.map { ISO8601DateFormatter().string(from: $0) }, source: .branch)
+            }
+            if claim != nil, l.closed, row == nil {
+                if claims?.entries[id]?.by != nil { graph.claimsOnClosed += 1 }
+                claim = nil
+            }
+            if var c = claim {
+                c.mine = me?.matches(c.by) ?? false
+                status.claim = c
+            }
+
+            // The swimlane: the first that applies.
+            let stage: Stage
+            if row == nil && l.finished {
+                stage = .done
+            } else if row == nil && l == .dropped {
+                stage = .dropped
+            } else if let row, !row.waitingGates.isEmpty {
+                stage = .inReview
+            } else if row?.started == false || (row == nil && ready.status == .true && claim != nil) {
+                stage = .claimed
+            } else if row != nil {
+                stage = .inProgress
+            } else if ready.status == .true {
+                stage = .ready
+            } else if l == .backlog {
+                stage = .backlog
+            } else {
+                stage = .planned
+            }
+            status.stage = stage
+            // Taken on, not started: what can go stale. A build claimed before it's ready is
+            // waiting on the plan, not on its claimant.
+            if stage == .claimed {
+                // An empty branch's last commit is main's, not the claim's: only `at` dates it.
+                let since = claim?.at.flatMap(LooseDate.parse)
+                graph.unstarted.append(.init(build: id, claim: status.claim, since: since, branch: row?.branch))
+            }
             graph.builds[i].status = status
             graph.builds[i].metadata.namespace = repoID
             if let a = plan?.annotations, inPlan.contains(id) {
                 graph.builds[i].metadata.annotations = (b.metadata.annotations ?? [:]).merging(a) { _, new in new }
             }
+        }
+        if let claims {
+            let ids = Set(graph.builds.map(\.id))
+            graph.claimsNotInPlan = claims.entries.values.filter { !ids.contains($0.build) && $0.by != nil }
+                .sorted { $0.line < $1.line }.map(\.build)
         }
         return graph
     }

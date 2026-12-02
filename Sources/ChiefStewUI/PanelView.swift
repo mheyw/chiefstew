@@ -68,6 +68,7 @@ public struct PanelView: View {
                 if !board.problems.isEmpty { section { problems } }
                 if !board.needsYou.isEmpty { section { needsYou } }
                 if !board.inProgress.isEmpty || !board.agentsWorking.isEmpty { section { inProgress } }
+                if !board.claimed.isEmpty { section { claimed } }
                 if !board.team.isEmpty { section { team } }
                 if !board.leftBehind.isEmpty || !board.leftNotes.isEmpty { section { leftBehind } }
             }
@@ -109,7 +110,7 @@ public struct PanelView: View {
 
     private var isEmpty: Bool {
         board.problems.isEmpty && board.needsYou.isEmpty && board.inProgress.isEmpty && board.agentsWorking.isEmpty
-            && board.team.isEmpty && board.leftBehind.isEmpty && board.leftNotes.isEmpty
+            && board.claimed.isEmpty && board.team.isEmpty && board.leftBehind.isEmpty && board.leftNotes.isEmpty
     }
 
     // MARK: header / footer
@@ -261,6 +262,17 @@ public struct PanelView: View {
             ForEach(Array(board.agentsWorking.enumerated()), id: \.element.id) { i, agents in
                 if i > 0 || !board.inProgress.isEmpty { RowDivider() }
                 AgentsRow(agents: agents, actions: actions)
+            }
+        }
+    }
+
+    /// Builds claimed but not started: a branch with nothing of its own yet.
+    private var claimed: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            SectionTitle(text: "Claimed, not started")
+            ForEach(Array(board.claimed.enumerated()), id: \.element.id) { i, card in
+                if i > 0 { RowDivider() }
+                ClaimedRow(card: card, now: now, actions: actions)
             }
         }
     }
@@ -571,6 +583,32 @@ struct TeamRow: View {
                 BranchLine(card: card, now: now)
                 Actions { BranchButtons(card: card, actions: actions) }
             }
+        }
+    }
+}
+
+/// A build claimed but not started: when, and its branch.
+struct ClaimedRow: View {
+    var card: BuildCard
+    var now: Date
+    var actions: PanelActions
+
+    var body: some View {
+        Row(label: "\(card.num) \(card.slug)") {
+            Line1(
+                dot: Palette.dot, name: Text("\(card.num) ").monospacedDigit() + Text(card.slug),
+                tag: card.tag, help: "\(card.num) \(card.slug)"
+            ) {
+                // An empty branch's last commit is main's, so only a claim commit dates it.
+                if let at = card.claimedAt {
+                    let who = card.mine == false ? card.claimedBy.map { "by \($0) " } ?? "" : ""
+                    Text("claimed \(who)\(Durations.ago(now.timeIntervalSince(at)))")
+                } else {
+                    Text("no commits yet")
+                }
+            }
+            BranchLine(card: card, now: now)
+            Actions { BranchButtons(card: card, actions: actions) }
         }
     }
 }

@@ -95,6 +95,14 @@ public struct BuildRow: Decodable, Sendable, Equatable {
     /// The newest change to the build's files, committed or not, when that's later than its
     /// last commit (a folder build's uncommitted work).
     public var changedAt: Date?
+    /// `false`: the branch has nothing of its own yet (no commits beyond main, nothing
+    /// uncommitted), only its claim. Claimed, not started.
+    public var started: Bool?
+    /// Who claimed the build: the author of the branch's first commit of its own. Left out for
+    /// a branch with nothing of its own, whose tip is only main's.
+    public var claimedBy: String?
+    /// When it was claimed, when status knows (a claim commit's date).
+    public var claimedAt: Date?
 
     public init(
         num: String, slug: String, branch: String = "", state: String = "",
@@ -124,7 +132,7 @@ public struct BuildRow: Decodable, Sendable, Equatable {
     enum CodingKeys: String, CodingKey {
         case num, slug, branch, state, lastCommitAt, merged, worktree, worktrees, behind, flags, lane,
             phases, gates, tasks, urls, progress, parked, author, mine, onlyOnOrigin, branchURL, budget,
-            title, folder, changedAt
+            title, folder, changedAt, started, claimedBy, claimedAt
     }
 
     public init(from decoder: Decoder) throws {
@@ -154,6 +162,9 @@ public struct BuildRow: Decodable, Sendable, Equatable {
         title = c.lenient(String.self, .title).flatMap { $0.isEmpty ? nil : $0 }
         folder = c.lenient(String.self, .folder)
         changedAt = c.lenient(FlexibleDate.self, .changedAt)?.date
+        started = c.lenient(Bool.self, .started)
+        claimedBy = c.lenient(String.self, .claimedBy).flatMap(Build.holdReason)
+        claimedAt = c.lenient(FlexibleDate.self, .claimedAt)?.date
     }
 
     public var isParked: Bool {

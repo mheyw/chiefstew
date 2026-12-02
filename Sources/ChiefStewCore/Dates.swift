@@ -32,6 +32,9 @@ public enum LooseDate {
         return f
     }
 
+    /// A date as `YYYY-MM-DD`, local.
+    public static func day(_ d: Date) -> String { local[2].string(from: d) }
+
     /// `2026-10-06`, with no time of day: it parses as local midnight, which isn't when it was.
     public static func isDateOnly(_ s: String) -> Bool {
         s.trimmingCharacters(in: .whitespaces).range(of: #"^\d{4}-\d{2}-\d{2}$"#, options: .regularExpression) != nil

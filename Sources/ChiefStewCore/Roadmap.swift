@@ -33,6 +33,12 @@ public struct RoadmapSpec: Sendable, Equatable {
         /// The header of a cell saying why a row is held (a trigger, someone else's build). Any
         /// text in it holds the build; blank or `—` doesn't. Optional per table.
         public var hold: [String]?
+        /// The header of a cell naming who has claimed the row's build. Blank or `—` is nobody.
+        /// Optional per table.
+        public var claimedBy: [String]?
+        /// Label → header: cells copied into each row's build as `metadata.labels`, so a
+        /// roadmap can meet a definition of ready (`"size": "Size"`). Row tables only.
+        public var labels: [String: String]?
     }
 
     public var file: String
@@ -95,7 +101,7 @@ public struct RoadmapSpec: Sendable, Equatable {
 
         var columns = Columns(num: "")
         if let c = o["columns"] as? [String: Any] {
-            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold"], "roadmap.columns")
+            unknown(c, ["num", "name", "status", "depends", "summary", "after", "hold", "claimedBy", "labels"], "roadmap.columns")
             if let num = c["num"] as? String, !num.trimmingCharacters(in: .whitespaces).isEmpty {
                 columns.num = num
             } else {
@@ -120,6 +126,14 @@ public struct RoadmapSpec: Sendable, Equatable {
             columns.depends = headers("depends")
             columns.after = headers("after")
             columns.hold = headers("hold")
+            columns.claimedBy = headers("claimedBy")
+            if let v = c["labels"] {
+                if let d = v as? [String: String], !d.isEmpty, d.values.allSatisfy({ !$0.trimmingCharacters(in: .whitespaces).isEmpty }) {
+                    columns.labels = d
+                } else {
+                    fail("roadmap.columns.labels", "must map each label to a column's header, e.g. { \"size\": \"Size\" }")
+                }
+            }
         } else {
             fail("roadmap.columns", "required: the header text of the table columns, e.g. { \"num\": \"#\", \"status\": \"Status\" }")
         }
@@ -161,8 +175,8 @@ public struct RoadmapSpec: Sendable, Equatable {
                 if let sec = d["section"] {
                     if let sec = sec as? String, !sec.trimmingCharacters(in: .whitespaces).isEmpty {
                         spec.dependsSection = sec
-                        if columns.depends == nil && columns.after == nil && columns.hold == nil {
-                            fail("roadmap.depends.section", "needs roadmap.columns.depends (or columns.after or columns.hold): the header of the links tables' depends column")
+                        if columns.depends == nil && columns.after == nil && columns.hold == nil && columns.claimedBy == nil {
+                            fail("roadmap.depends.section", "needs roadmap.columns.depends (or columns.after, columns.hold or columns.claimedBy): the header of the links tables' depends column")
                         }
                     } else {
                         fail("roadmap.depends.section", "must be a heading's text")
@@ -201,6 +215,10 @@ public struct Roadmap: Sendable, Equatable {
         public var after: [String] = []
         /// From `columns.hold`, as plain text: why the row is held. Empty when it isn't.
         public var hold: String = ""
+        /// From `columns.claimedBy`, as plain text: who has the build. Empty when nobody.
+        public var claimedBy: String = ""
+        /// From `columns.labels`: non-blank cells, by label.
+        public var labels: [String: String] = [:]
         /// From `columns.summary`.
         public var summary: String = ""
         /// The depends cell as written, resolved into `depends` once every row is known.
@@ -240,6 +258,8 @@ public struct Roadmap: Sendable, Equatable {
     public var afterLinks: [String: [String]] = [:]
     /// Holds from the links tables' `columns.hold` cells; several for one ID are joined with `; `.
     public var holds: [String: String] = [:]
+    /// Claims from the links tables' `columns.claimedBy` cells; a row's own cell wins.
+    public var claimedBy: [String: String] = [:]
     public var linkLines: [String: Int] = [:]
     /// Rows the links tables read (with an ID and a depends, after or hold cell).
     public var linkRows = 0
@@ -376,6 +396,8 @@ public enum RoadmapParser {
             let summaryCol = spec.columns.summary.flatMap(index)
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
             let holdCol = spec.columns.hold?.lazy.compactMap(index).first
+            let claimedCol = spec.columns.claimedBy?.lazy.compactMap(index).first
+            let labelCols = (spec.columns.labels ?? [:]).compactMapValues(index)
 
             var rows: [Roadmap.Row] = []
             for (n, cells) in body {
@@ -405,6 +427,8 @@ public enum RoadmapParser {
                 if let dependsRe { row.statusDepends = proseIDs(text, dependsRe) }
                 if let afterCol, cells.indices.contains(afterCol) { row.afterText = cells[afterCol] }
                 row.hold = Build.holdReason(cell(holdCol)) ?? ""
+                row.claimedBy = Build.holdReason(cell(claimedCol)) ?? ""
+                for (label, col) in labelCols { if let v = Build.holdReason(cell(col)) { row.labels[label] = v } }
                 if let num {
                     if let first = firstLine[num] {
                         roadmap.duplicates.append(.init(num: num, line: n, firstLine: first))
@@ -465,6 +489,7 @@ public enum RoadmapParser {
             let depCol = spec.columns.depends?.lazy.compactMap(index).first
             let afterCol = spec.columns.after?.lazy.compactMap(index).first
             let holdCol = spec.columns.hold?.lazy.compactMap(index).first
+            let claimedCol = spec.columns.claimedBy?.lazy.compactMap(index).first
             var j = i + 2
             while j < range.upperBound {
                 let l = lines[j]
@@ -473,13 +498,15 @@ public enum RoadmapParser {
                 let dep = depCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
                 let after = afterCol.flatMap { c.indices.contains($0) ? c[$0] : nil }
                 let hold = holdCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
-                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil {
+                let claimed = claimedCol.flatMap { c.indices.contains($0) ? Build.holdReason(plain(c[$0])) : nil }
+                if let numCol, c.indices.contains(numCol), dep != nil || after != nil || hold != nil || claimed != nil {
                     let num = plain(c[numCol])
                     if matches(idPattern, num) {
                         roadmap.linkRows += 1
                         if let dep { roadmap.linkTexts[num, default: []].append(dep) }
                         if let after { roadmap.afterLinkTexts[num, default: []].append(after) }
                         if let hold { roadmap.holds[num] = roadmap.holds[num].map { "\($0); \(hold)" } ?? hold }
+                        if let claimed, roadmap.claimedBy[num] == nil { roadmap.claimedBy[num] = claimed }
                         if roadmap.linkLines[num] == nil { roadmap.linkLines[num] = j + 1 }
                     }
                 }

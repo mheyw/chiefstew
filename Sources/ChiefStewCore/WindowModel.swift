@@ -56,7 +56,7 @@ public struct RepoView: Sendable, Equatable, Identifiable {
         // Every card the board made, once: needs-you first (in its order), then in progress,
         // then teammates'.
         var seen = Set<String>()
-        let cards = (board.needsYou.compactMap(\.card) + board.inProgress + board.team.compactMap(\.card))
+        let cards = (board.needsYou.compactMap(\.card) + board.inProgress + board.claimed + board.team.compactMap(\.card))
             .filter { seen.insert($0.id).inserted }
         return repos.map { repo in
             let path = repo.path

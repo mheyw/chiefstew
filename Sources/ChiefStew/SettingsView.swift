@@ -156,6 +156,10 @@ private struct GeneralPane: View {
     @State private var launchAtLogin = LaunchAtLogin.isOn
     @State private var launchError: String?
     @State private var nodePath = ""
+    @State private var aliases = ""
+    /// As loaded, so closing Settings never overwrites aliases added meanwhile (`chiefstew me add`).
+    @State private var loadedAliases = ""
+    @FocusState private var aliasesFocused: Bool
     @FocusState private var nodeFocused: Bool
     @State private var hooksError: String?
 
@@ -230,6 +234,14 @@ private struct GeneralPane: View {
                     }
                 }
             }
+            Section("Claims") {
+                TextField("Other names you claim builds under, comma-separated", text: $aliases)
+                    .focused($aliasesFocused)
+                    .onSubmit(commitAliases)
+                    .onChange(of: aliasesFocused) { _, focused in if !focused { commitAliases() } }
+                Text("A claim is yours when it names your git name or email in that repo, or one of these. `chiefstew ready` lists the unclaimed builds and yours. Kept here, never in a repo.")
+                    .font(.callout).foregroundStyle(.secondary)
+            }
             Section("Node") {
                 TextField("Path to node (leave empty to find it through your login shell)", text: $nodePath)
                     .focused($nodeFocused)
@@ -247,9 +259,20 @@ private struct GeneralPane: View {
         .formStyle(.grouped)
         .onAppear {
             nodePath = model.settings.nodePath ?? ""
+            aliases = Aliases.load(.standard).joined(separator: ", ")
+            loadedAliases = aliases
             model.refreshHooksState()
         }
-        .onDisappear(perform: commitNode)
+        .onDisappear {
+            commitNode()
+            commitAliases()
+        }
+    }
+
+    private func commitAliases() {
+        guard aliases != loadedAliases else { return }
+        Aliases.save(aliases.split(separator: ",").map(String.init), to: .standard)
+        loadedAliases = aliases
     }
 
     /// Saved on Return and also when the field loses focus or Settings closes, so an edit is never dropped.

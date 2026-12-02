@@ -53,11 +53,16 @@ public struct BuildSpec: Sendable, Equatable, Codable {
     /// trigger outside the plan, someone else's build). A held build isn't `Ready` (reason
     /// `Held`), but isn't `Blocked` either.
     public var hold: String?
+    /// Who has taken the build on, as the plan says (a name, a login or an email). A claims
+    /// source (`claims` in `.chiefstew.json`) wins over it. Claims never change `Ready`.
+    public var claimedBy: String?
+    /// When it was claimed: ISO 8601 or `YYYY-MM-DD`, as written.
+    public var claimedAt: String?
 
     public init(
         title: String, summary: String? = nil, lifecycle: Lifecycle = .planned, note: String? = nil,
         doneAt: String? = nil, group: String? = nil, dependsOn: [String]? = nil, after: [String]? = nil,
-        hold: String? = nil
+        hold: String? = nil, claimedBy: String? = nil, claimedAt: String? = nil
     ) {
         self.title = title
         self.summary = summary
@@ -68,6 +73,31 @@ public struct BuildSpec: Sendable, Equatable, Codable {
         self.dependsOn = dependsOn
         self.after = after
         self.hold = hold
+        self.claimedBy = claimedBy
+        self.claimedAt = claimedAt
+    }
+}
+
+/// Who has a build, resolved from the plan and the claims source (contract § 4d). A layer over
+/// `Ready`, never part of it.
+public struct Claim: Sendable, Equatable, Codable {
+    /// Where the claim came from, in the order they win: a claims source, the plan, the branch
+    /// (who cut it, from status `claimedBy`).
+    public enum Source: String, Sendable, Equatable, Codable { case claims, plan, branch }
+
+    /// As written.
+    public var by: String
+    /// As written; nil when the source didn't say.
+    public var at: String?
+    public var source: Source
+    /// `by` names this clone's git user or one of their aliases.
+    public var mine: Bool
+
+    public init(by: String, at: String? = nil, source: Source, mine: Bool = false) {
+        self.by = by
+        self.at = at
+        self.source = source
+        self.mine = mine
     }
 }
 
@@ -93,6 +123,36 @@ public struct Condition: Sendable, Equatable, Codable {
     }
 }
 
+/// A build's swimlane: where it is between being written down and being done. The first that
+/// applies, in this order: done, dropped, inReview, claimed, inProgress, ready, backlog, planned.
+public enum Stage: String, Sendable, Equatable, Codable, CaseIterable {
+    /// Done or folded, and not live.
+    case done
+    /// Dropped, and not live.
+    case dropped
+    /// Live, with a gate waiting.
+    case inReview
+    /// Taken on but not started: live with nothing of its own yet, or `Ready` and claimed.
+    case claimed
+    /// Live, with work on it.
+    case inProgress
+    /// `Ready`, and nobody has it.
+    case ready
+    /// In the backlog: not yet placed.
+    case backlog
+    /// Everything else: written down, not ready yet.
+    case planned
+
+    /// For people: `in progress`.
+    public var words: String {
+        switch self {
+        case .inReview: "in review"
+        case .inProgress: "in progress"
+        default: rawValue
+        }
+    }
+}
+
 /// What Chief Stew computed about a build: never written by a plan's author.
 public struct BuildStatus: Sendable, Equatable, Codable {
     /// Status (contract § 4) reports it: it's in flight, whatever the plan says.
@@ -111,6 +171,13 @@ public struct BuildStatus: Sendable, Equatable, Codable {
     /// Builds ordered after this one (`spec.after` read backwards), in plan order. Left out
     /// when there are none.
     public var followedBy: [String]?
+    /// Who has the build, when someone does (from v0.2.22).
+    public var claim: Claim?
+    /// `false` for a live build whose branch has nothing of its own yet: claimed, not started.
+    /// Left out otherwise (from v0.2.22).
+    public var started: Bool?
+    /// The build's swimlane, computed from everything above (from v0.2.22).
+    public var stage: Stage?
     public var conditions: [Condition]
 
     public init(live: Bool = false, inPlan: Bool = true, unlocks: [String] = [], conditions: [Condition] = []) {
@@ -186,6 +253,11 @@ public struct Build: Sendable, Equatable, Codable {
         }
         var spec = BuildSpec(title: title, summary: text("summary"), note: text("note"), doneAt: text("doneAt"), group: text("group"))
         spec.hold = text("hold").flatMap(holdReason)
+        spec.claimedBy = text("claimedBy").flatMap(holdReason)
+        spec.claimedAt = text("claimedAt")
+        if let d = spec.claimedAt, LooseDate.parse(d) == nil {
+            warnings.append("spec.claimedAt \"\(d)\" isn't ISO 8601 or YYYY-MM-DD")
+        }
         if let raw = s["lifecycle"] {
             if let l = (raw as? String).flatMap(Lifecycle.init(rawValue:)) {
                 spec.lifecycle = l
@@ -219,7 +291,7 @@ public struct Build: Sendable, Equatable, Codable {
         var build = Build(name, spec)
         build.metadata.labels = strings(meta["labels"], "metadata.labels")
         build.metadata.annotations = strings(meta["annotations"], "metadata.annotations")
-        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after", "hold"]
+        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn", "after", "hold", "claimedBy", "claimedAt"]
         for key in s.keys.sorted() where !known.contains(key) {
             warnings.append("spec.\(key) isn't a key this copy knows; ignored")
         }

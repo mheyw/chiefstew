@@ -4,7 +4,7 @@ A macOS menu-bar app that shows, live, what your coding agents and builds are do
 
 - Works with **any git repo**. With no setup, it shows each repo's agents. A repo that adds a read-only status command also gets its builds, phases, gates and leftovers.
 - **The window** (⌘O from the panel) shows a repo's **roadmap**, read from the plan it already keeps (what's in flight, what's marked next, what's still to come and what's shipped), and the full detail of anything left behind. Set one up with `chiefstew prompt roadmap`, or **Copy roadmap setup prompt** in the window.
-- **What can start now:** give the plan links (what each build depends on) and `chiefstew ready` lists the builds whose dependencies are done, as JSON for people and agents. Set one up with `chiefstew prompt plan`.
+- **What can start now:** give the plan links (what each build depends on) and `chiefstew ready` lists the builds whose dependencies are done, as JSON for people and agents: the unclaimed ones and yours (`--everyone` for all, by person). Set one up with `chiefstew prompt plan`.
 - **Local only:** no network listeners, no telemetry. It never changes your repos.
 - macOS 14+, Swift only. Built from source with one command.
 

@@ -61,6 +61,9 @@ public enum StatusJSON {
             if let v = b.title { row["title"] = v }
             if let v = b.folder { row["folder"] = v }
             if let t = b.changedAt { row["changedAt"] = iso.string(from: t) }
+            if let v = b.started { row["started"] = v }
+            if let v = b.claimedBy { row["claimedBy"] = v }
+            if let t = b.claimedAt { row["claimedAt"] = iso.string(from: t) }
             return row
         }
         return out

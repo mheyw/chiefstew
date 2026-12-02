@@ -305,7 +305,7 @@ struct AddRepoWizard: View {
                 // the owner's tools as the app's status reads do.
                 let client = model.login.map { StatusClient(login: $0) }
                     ?? StatusClient(node: nil, environment: ProcessInfo.processInfo.environment)
-                let result = await Task.detached { WorkflowCheck.run(repo: repo, client: client) }.value
+                let result = await Task.detached { WorkflowCheck.run(repo: repo, client: client, aliases: Aliases.load(.standard)) }.value
                 guard !Task.isCancelled else { return }
                 checkResult = result
                 test = nil
