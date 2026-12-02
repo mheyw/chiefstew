@@ -22,6 +22,7 @@ A repo can do any subset:
 | A sweep command | Leftovers too: leaked databases or stacks, stray processes and routes |
 | Events from its scripts | Gates and phase changes appear at once, not at the next poll |
 | A roadmap description | The plan around its builds: what's shipped, what's marked next and what's still to come (§4c) |
+| Links between planned builds | What each build waits for, and what can start now, for people and agents (§4d) |
 
 ## 1. Locations
 
@@ -162,8 +163,9 @@ Status knows nothing about agent sessions, so Chief Stew keeps a small per-`sess
 - Each command is an **argv list**, run directly with no shell, with the repo as the working directory.
 - argv[0] `node` means the owner's Node, found through their login shell. A program containing `/` is taken relative to the repo. Anything else is looked up on the owner's login `PATH`.
 - `sweep` and `name` are optional.
+- `id` (optional) is the repo's stable ID, a slug such as `my-app` (letters, digits, `.`, `_`, `-`). It defaults to the repo folder's name. Unlike `name` (shown to people), it names the repo in `chiefstew plan` output and in links from other repos (§4d). An invalid `id` is reported by `chiefstew check` and the folder's name is used.
 - Use `workflow` or `status`, not both.
-- `roadmap` (optional) can sit alongside either, or neither (§4c).
+- `roadmap` (optional) can sit alongside either, or neither (§4c). So can `plan` (§4d).
 - No `.chiefstew.json`: the repo is watched for **agents only**.
 
 **Commands must be read-only.** No network (no `git fetch`), no writes, no locks. Chief Stew sets `GIT_OPTIONAL_LOCKS=0` and `NO_COLOR=1`, and kills a status call after 20 s and a sweep after 60 s.
@@ -266,6 +268,100 @@ Status covers builds in flight only. A repo that writes its plan down (a markdow
 - **A status command can't supply a roadmap** in v1. A repo using `status` describes its roadmap with this block like any other, and Chief Stew reads the file with git itself.
 - **`chiefstew roadmap` is for diagnosis only:** it prints what Chief Stew read as JSON. That output isn't part of the contract and may change.
 
+### 4d. Plan (optional)
+
+A plan is a repo's builds as `Build` objects: what each one is, where it stands, and what it **depends on**. From that, Chief Stew computes what each build unlocks and whether it's ready to start. It follows the Kubernetes Resource Model's shape: `spec` is what the plan's author writes; `status` is computed by Chief Stew and never written back. (From v0.2.17.)
+
+Builds come from one of three sources:
+
+| Source | In `.chiefstew.json` | |
+|---|---|---|
+| The markdown roadmap (§4c) | `roadmap`, with `columns.depends` or `depends.match` for links | Every numbered row is a build. The format is in [workflow.md](workflow.md#plan-what-waits-on-what). |
+| A plan file | `"plan": { "file": "docs/plan.jsonl" }` | JSON Lines, one `Build` per line. Read from git on the roadmap's branch (§4c), not the checkout, keyed on its blob ID, 256 KB at most. One build per line keeps merges clean when several agents edit the plan. |
+| A plan command | `"plan": { "command": ["./scripts/plan.sh"] }` | Prints a `BuildList`. It follows §4a and §6: read-only, no network, the status environment, killed after 20 s. `chiefstew check` runs it. |
+
+With both `plan` and `roadmap`, `plan` is the source of builds (`check` says so), and the roadmap still shows in the window. Older copies ignore the top-level `plan` and `id` keys (`check` lists them as unknown), so committing them breaks nothing for teammates who haven't updated.
+
+#### A `Build`
+
+```json
+{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"013","labels":{"area":"checkout"}},"spec":{"title":"Saved cards","summary":"Store cards for one-tap checkout","lifecycle":"next","group":"Stage 2 · Checkout","dependsOn":["012"]}}
+```
+
+| Field | Required | Notes |
+|---|---|---|
+| `apiVersion`, `kind` | yes | `chiefstew/v1`, `Build`. Anything else is skipped and reported. |
+| `metadata.name` | yes | The build's ID, a string, joined to status `num` (§4b). The same rule as a roadmap ID: letters, digits, `.`, `_`, `-`, starting with a letter or digit. |
+| `metadata.labels`, `metadata.annotations` | no | String to string. |
+| `spec.title` | yes | The name shown after the ID. |
+| `spec.summary` | no | One or two lines. |
+| `spec.lifecycle` | no | `planned` (the default), `next`, `active`, `done`, `folded` (merged into another build), `dropped`. An unknown value is read as `planned` and reported. |
+| `spec.note` | no | Free text as written, e.g. "Merged into 011". |
+| `spec.doneAt` | no | ISO 8601 or `YYYY-MM-DD`. |
+| `spec.group` | no | A display group, ordered by first appearance. |
+| `spec.dependsOn` | no | IDs of builds in this repo that must be done first. `other-id:012` names a build in the repo whose `id` is `other-id`; links to other repos are reported but not followed yet. |
+
+A line or item that isn't a valid `Build` is skipped with its reason; it never stops the rest. If an ID appears twice, the first wins. Any `status` in the input is ignored. Order is meaningful: it's the plan's order everywhere builds are listed.
+
+#### A `BuildList`
+
+A plan command prints one, and `chiefstew plan` and `chiefstew ready` print one:
+
+```json
+{"apiVersion":"chiefstew/v1","kind":"BuildList","metadata":{"generatedAt":"2026-12-02T10:00:00Z"},"items":[]}
+```
+
+#### Computed status
+
+`chiefstew plan` prints every build with its computed `status`. Each item has `metadata.namespace` set to the repo's `id`. When the plan came from a file, each item's `metadata.annotations` also has `chiefstew/ref`, `chiefstew/commit` and `chiefstew/blob`: the exact revision of the plan it was read from. Builds status reports that the plan doesn't list come after the plan's, with `inPlan: false`.
+
+```json
+"status": {
+  "live": true,
+  "inPlan": true,
+  "state": "Plan ready, waiting on review",
+  "phase": "Build",
+  "gatesWaiting": 1,
+  "agents": 2,
+  "unlocks": ["014", "016"],
+  "conditions": [
+    {"type": "Ready",       "status": "False", "reason": "Live",        "message": "in progress: Plan ready, waiting on review"},
+    {"type": "Blocked",     "status": "False", "reason": "DependenciesDone", "message": "011 is done"},
+    {"type": "NeedsReview", "status": "True",  "reason": "GateWaiting", "message": "Review gate waiting"}
+  ]
+}
+```
+
+- `live`: status (§4b) reports the build, so it's in progress whatever the plan says. `state`, `phase` (the active phase's name) and `gatesWaiting` are given only for a live build.
+- `agents`: agent sessions Chief Stew has seen on the build (§3.3). Left out when Chief Stew isn't installed.
+- `unlocks`: the builds that depend on this one: `dependsOn` read backwards.
+- A dependency is **satisfied** when it's `done` or `folded` and not live.
+
+Conditions follow KRM: `type`, `status` (`True`, `False` or `Unknown`), a CamelCase `reason` and a `message`. They come only from stated links, never from prose or order.
+
+| Type | Given for | `True` when |
+|---|---|---|
+| `Ready` | every build | the build isn't live, its lifecycle is `planned` or `next`, it's in no cycle, and every dependency is satisfied |
+| `Blocked` | every build | a dependency in this repo isn't satisfied |
+| `NeedsReview` | live builds | a gate is waiting |
+
+The first reason that applies is the one given:
+
+| `Ready` | `Blocked` |
+|---|---|
+| 1. `Lifecycle` (`False`): done, folded or dropped | 1. `Lifecycle` (`False`): done, folded or dropped |
+| 2. `Live` (`False`): in progress | 2. `DependencyDropped` (`True`): a dependency was dropped |
+| 3. `StatusUnavailable` (`Unknown`): status couldn't be read, so what's live isn't known | 3. `DependsOn` (`True`): a dependency isn't done |
+| 4. `Lifecycle` (`False`): marked `active` in the plan, but status doesn't report it | 4. `UnknownDependency` (`Unknown`): a dependency isn't in the plan or status |
+| 5. `Cycle` (`False`): it depends on itself through others | 5. `OtherRepo` (`Unknown`): a dependency is in another repo |
+| 6. `DependsOn` or `DependencyDropped` (`False`), as `Blocked` | 6. `NoDependencies` or `DependenciesDone` (`False`) |
+| 7. `UnknownDependency` or `OtherRepo` (`Unknown`), as `Blocked` | |
+| 8. `NoDependencies` or `DependenciesDone` (`True`) | |
+
+`NeedsReview` is `GateWaiting` (`True`) or `NoGateWaiting` (`False`).
+
+`chiefstew ready` prints the builds whose `Ready` is `True`, in plan order (`--all`: every registered repo). `Ready` says only what the plan states: gates still need the owner, and Chief Stew still runs nothing. When status can't be read, both commands say so on stderr and exit 1.
+
 ## 5. Sweep (optional)
 
 The sweep command reports leftovers from finished work. It only reports; it never deletes anything.
@@ -304,4 +400,4 @@ The sweep command reports leftovers from finished work. It only reports; it neve
 
 ## 7. Versioning
 
-Adding optional fields or new kinds is **not** a version change. That covers `.chiefstew.json` too: from v0.2.2, keys inside `workflow` and `roadmap` that a copy doesn't know are ignored (and reported by `chiefstew check`), so a description written for a newer Chief Stew still works on an older one, without the newer key's effect. Copies before v0.2.2 rejected such keys, so a repo committing a key added since should expect teammates to have updated. Removing or renaming a field, or changing what one means, bumps `v`. Chief Stew then supports both versions for one release.
+Adding optional fields or new kinds is **not** a version change. The plan's objects (§4d) carry their own version in `apiVersion` (`chiefstew/v1`), which follows the same rule. That covers `.chiefstew.json` too: from v0.2.2, keys inside `workflow` and `roadmap` that a copy doesn't know are ignored (and reported by `chiefstew check`), so a description written for a newer Chief Stew still works on an older one, without the newer key's effect. Copies before v0.2.2 rejected such keys, so a repo committing a key added since should expect teammates to have updated. Removing or renaming a field, or changing what one means, bumps `v`. Chief Stew then supports both versions for one release.

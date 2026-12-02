@@ -1,0 +1,251 @@
+import Foundation
+
+// The plan model (contract § 4d): KRM-shaped `Build` objects. `spec` is what the plan's author
+// wrote; `status` is what Chief Stew computed (`BuildGraph`), never written back. Decoding is per
+// line or per item: a bad one is skipped with its reason, never fatal.
+
+/// Where a build stands, as its author wrote it. The same words as a roadmap row's status.
+public enum Lifecycle: String, Sendable, Equatable, Codable, CaseIterable {
+    case planned, next, active, done, folded, dropped
+
+    init(_ status: RowStatus) { self = Lifecycle(rawValue: status.rawValue) ?? .planned }
+
+    /// Done or folded into another build: what a dependency needs to be.
+    public var finished: Bool { self == .done || self == .folded }
+    /// Finished or dropped: nothing left to pick up.
+    public var closed: Bool { finished || self == .dropped }
+}
+
+public struct ObjectMeta: Sendable, Equatable, Codable {
+    /// The build's ID, joined to status `num`.
+    public var name: String
+    /// The repo's `id`, set on every item `chiefstew plan` and `chiefstew ready` print.
+    public var namespace: String?
+    public var labels: [String: String]?
+    public var annotations: [String: String]?
+
+    public init(name: String, namespace: String? = nil, labels: [String: String]? = nil, annotations: [String: String]? = nil) {
+        self.name = name
+        self.namespace = namespace
+        self.labels = labels
+        self.annotations = annotations
+    }
+}
+
+public struct BuildSpec: Sendable, Equatable, Codable {
+    public var title: String
+    public var summary: String?
+    public var lifecycle: Lifecycle
+    public var note: String?
+    /// ISO 8601 or `YYYY-MM-DD`, as written.
+    public var doneAt: String?
+    public var group: String?
+    /// IDs in this repo; `other-id:012` names a build in another repo (not followed in v1).
+    public var dependsOn: [String]?
+
+    public init(
+        title: String, summary: String? = nil, lifecycle: Lifecycle = .planned, note: String? = nil,
+        doneAt: String? = nil, group: String? = nil, dependsOn: [String]? = nil
+    ) {
+        self.title = title
+        self.summary = summary
+        self.lifecycle = lifecycle
+        self.note = note
+        self.doneAt = doneAt
+        self.group = group
+        self.dependsOn = dependsOn
+    }
+}
+
+/// A KRM condition: `Ready`, `Blocked`, `NeedsReview`.
+public struct Condition: Sendable, Equatable, Codable {
+    public enum State: String, Sendable, Equatable, Codable {
+        case `true` = "True", `false` = "False", unknown = "Unknown"
+    }
+
+    public var type: String
+    public var status: State
+    /// CamelCase, e.g. `DependsOn`.
+    public var reason: String
+    public var message: String
+    /// When Chief Stew saw the change. Left out until something records transitions.
+    public var lastTransitionTime: String?
+
+    public init(type: String, status: State, reason: String, message: String) {
+        self.type = type
+        self.status = status
+        self.reason = reason
+        self.message = message
+    }
+}
+
+/// What Chief Stew computed about a build: never written by a plan's author.
+public struct BuildStatus: Sendable, Equatable, Codable {
+    /// Status (contract § 4) reports it: it's in flight, whatever the plan says.
+    public var live: Bool
+    /// False for a live build the plan doesn't list.
+    public var inPlan: Bool
+    public var state: String?
+    /// The active phase's name.
+    public var phase: String?
+    public var gatesWaiting: Int?
+    /// Agent sessions Chief Stew has seen on the build (from events). Left out when Chief Stew
+    /// isn't installed, rather than claiming none.
+    public var agents: Int?
+    /// Builds that depend on this one, in plan order.
+    public var unlocks: [String]
+    public var conditions: [Condition]
+
+    public init(live: Bool = false, inPlan: Bool = true, unlocks: [String] = [], conditions: [Condition] = []) {
+        self.live = live
+        self.inPlan = inPlan
+        self.unlocks = unlocks
+        self.conditions = conditions
+    }
+
+    public func condition(_ type: String) -> Condition? { conditions.first { $0.type == type } }
+}
+
+public struct Build: Sendable, Equatable, Codable {
+    public static let apiVersion = "chiefstew/v1"
+
+    public var apiVersion: String = Build.apiVersion
+    public var kind: String = "Build"
+    public var metadata: ObjectMeta
+    public var spec: BuildSpec
+    public var status: BuildStatus?
+
+    public var id: String { metadata.name }
+
+    public init(_ name: String, _ spec: BuildSpec, labels: [String: String]? = nil) {
+        metadata = ObjectMeta(name: name, labels: labels)
+        self.spec = spec
+    }
+
+    /// A parsed object, or why it was skipped, plus anything worth saying about it.
+    public struct Parsed: Sendable, Equatable {
+        public var build: Build?
+        public var problem: String?
+        public var warnings: [String] = []
+    }
+
+    /// Reads one object. Any `status` on it is ignored: status is computed, never read.
+    public static func parse(_ any: Any) -> Parsed {
+        guard let o = any as? [String: Any] else { return .init(problem: "not a JSON object") }
+        let api = o["apiVersion"] as? String
+        let kind = o["kind"] as? String
+        guard api == apiVersion, kind == "Build" else {
+            return .init(problem: "apiVersion \(api.map { "\"\($0)\"" } ?? "missing"), kind \(kind.map { "\"\($0)\"" } ?? "missing"): only \(apiVersion) Build is read")
+        }
+        guard let meta = o["metadata"] as? [String: Any] else { return .init(problem: "metadata is required") }
+        guard let name = meta["name"] as? String else { return .init(problem: "metadata.name is required, as a string (\"012\", not 12)") }
+        guard RoadmapParser.matches(RoadmapParser.idPattern, name) else {
+            return .init(problem: "metadata.name \"\(name)\" isn't an ID (letters, digits, . _ -, starting with a letter or digit)")
+        }
+        guard let s = o["spec"] as? [String: Any] else { return .init(problem: "\(name): spec is required") }
+        guard let title = s["title"] as? String, !title.trimmingCharacters(in: .whitespaces).isEmpty else {
+            return .init(problem: "\(name): spec.title is required")
+        }
+        var warnings: [String] = []
+        func strings(_ value: Any?, _ path: String) -> [String: String]? {
+            guard let value else { return nil }
+            guard let d = value as? [String: Any] else {
+                warnings.append("\(path) must be an object of strings; ignored")
+                return nil
+            }
+            var out: [String: String] = [:]
+            for (k, v) in d {
+                if let v = v as? String { out[k] = v } else { warnings.append("\(path).\(k) must be a string; ignored") }
+            }
+            return out.isEmpty ? nil : out
+        }
+        func text(_ key: String) -> String? {
+            guard let v = s[key] else { return nil }
+            guard let t = v as? String else {
+                warnings.append("spec.\(key) must be a string; ignored")
+                return nil
+            }
+            return t.isEmpty ? nil : t
+        }
+        var spec = BuildSpec(title: title, summary: text("summary"), note: text("note"), doneAt: text("doneAt"), group: text("group"))
+        if let raw = s["lifecycle"] {
+            if let l = (raw as? String).flatMap(Lifecycle.init(rawValue:)) {
+                spec.lifecycle = l
+            } else {
+                warnings.append("spec.lifecycle \(raw) isn't one of \(Lifecycle.allCases.map(\.rawValue).joined(separator: ", ")); read as planned")
+            }
+        }
+        if let d = spec.doneAt, LooseDate.parse(d) == nil {
+            warnings.append("spec.doneAt \"\(d)\" isn't ISO 8601 or YYYY-MM-DD")
+        }
+        if let deps = s["dependsOn"] {
+            guard let list = deps as? [Any] else {
+                return .init(problem: "\(name): spec.dependsOn must be a list of IDs")
+            }
+            var out: [String] = []
+            for d in list {
+                guard let id = d as? String, isDependency(id) else {
+                    warnings.append("spec.dependsOn entry \(d) isn't an ID or other-id:ID; ignored")
+                    continue
+                }
+                if !out.contains(id) { out.append(id) }
+            }
+            spec.dependsOn = out.isEmpty ? nil : out
+        }
+        var build = Build(name, spec)
+        build.metadata.labels = strings(meta["labels"], "metadata.labels")
+        build.metadata.annotations = strings(meta["annotations"], "metadata.annotations")
+        let known: Set<String> = ["title", "summary", "lifecycle", "note", "doneAt", "group", "dependsOn"]
+        for key in s.keys.sorted() where !known.contains(key) {
+            warnings.append("spec.\(key) isn't a key this copy knows; ignored")
+        }
+        return .init(build: build, warnings: warnings)
+    }
+
+    /// `012`, or `other-id:012` for a build in another repo.
+    static func isDependency(_ s: String) -> Bool {
+        let parts = s.split(separator: ":", omittingEmptySubsequences: false)
+        guard parts.count <= 2 else { return false }
+        return parts.allSatisfy { RoadmapParser.matches(RoadmapParser.idPattern, String($0)) }
+    }
+}
+
+/// The plan command's output, and what `chiefstew plan` and `chiefstew ready` print.
+public struct BuildList: Sendable, Equatable, Codable {
+    public struct Meta: Sendable, Equatable, Codable {
+        public var generatedAt: String?
+        public var annotations: [String: String]?
+    }
+
+    public var apiVersion: String = Build.apiVersion
+    public var kind: String = "BuildList"
+    public var metadata: Meta
+    public var items: [Build]
+
+    public init(items: [Build], generatedAt: Date? = nil) {
+        self.items = items
+        metadata = Meta(generatedAt: generatedAt.map { ISO8601DateFormatter().string(from: $0) })
+    }
+
+    /// Contract JSON: keys sorted, nothing left out of the shape but empty optionals.
+    public func json() -> String {
+        let e = JSONEncoder()
+        e.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        return (try? e.encode(self)).map { String(decoding: $0, as: UTF8.self) } ?? "{}"
+    }
+
+    /// A plan command's output. The list itself must be a `chiefstew/v1` `BuildList`; each item
+    /// that isn't a valid `Build` is skipped with its reason (`line` is its 1-based position).
+    public static func parse(_ data: Data) -> Result<(builds: [(Int, Build.Parsed)], count: Int), RoadmapProblem> {
+        guard let o = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return .failure(.init(message: "the plan command didn't print a JSON object", hint: "It must print a chiefstew/v1 BuildList (contract § 4d)."))
+        }
+        guard o["apiVersion"] as? String == Build.apiVersion, o["kind"] as? String == "BuildList" else {
+            return .failure(.init(message: "the plan command printed something other than a \(Build.apiVersion) BuildList", hint: "Set \"apiVersion\": \"\(Build.apiVersion)\" and \"kind\": \"BuildList\" (contract § 4d)."))
+        }
+        guard let items = o["items"] as? [Any] else {
+            return .failure(.init(message: "the plan command's BuildList has no items list", hint: nil))
+        }
+        return .success((items.enumerated().map { ($0.offset + 1, Build.parse($0.element)) }, items.count))
+    }
+}

@@ -89,6 +89,33 @@ public struct StatusClient: Sendable {
         } catch {
             return .failure(.launch(command, String(describing: error)))
         }
+        return Self.interpret(result, command: command, timeout: timeout).flatMap { text in
+            do {
+                return .success(try JSONDecoder().decode(T.self, from: Data(text.utf8)))
+            } catch {
+                return .failure(.badJSON(command, String(describing: error)))
+            }
+        }
+    }
+
+    /// Runs a repo command the way status runs (same lookup, environment and rules), blocking
+    /// the caller, and returns the JSON text it printed. For the plan command (contract § 4d).
+    public func output(repo: String, argv: [String], timeout: TimeInterval) -> Swift.Result<String, StatusError> {
+        let command = RepoConfig.display(argv)
+        guard let exe = executable(argv[0], repo: repo) else {
+            return .failure(.launch(command, "\(argv[0]) not found"))
+        }
+        do {
+            let result = try CommandRunner.runBlocking(
+                exe, Array(argv.dropFirst()), cwd: repo, environment: environment, timeout: timeout)
+            return Self.interpret(result, command: command, timeout: timeout)
+        } catch {
+            return .failure(.launch(command, String(describing: error)))
+        }
+    }
+
+    /// A finished command's stdout as JSON text, or why it isn't.
+    static func interpret(_ result: CommandResult, command: String, timeout: TimeInterval) -> Swift.Result<String, StatusError> {
         if result.timedOut { return .failure(.timeout(command, timeout)) }
         guard result.exitCode == 0 else {
             let last = result.stderrText.split(separator: "\n").last.map(String.init) ?? ""
@@ -97,11 +124,7 @@ public struct StatusClient: Sendable {
         let text = String(decoding: result.stdout, as: UTF8.self)
             .trimmingCharacters(in: .whitespacesAndNewlines)
         guard text.hasPrefix("{") else { return .failure(.noJSONSupport(command)) }
-        do {
-            return .success(try JSONDecoder().decode(T.self, from: Data(text.utf8)))
-        } catch {
-            return .failure(.badJSON(command, String(describing: error)))
-        }
+        return .success(text)
     }
 }
 

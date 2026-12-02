@@ -330,7 +330,10 @@ private func roadmapRepo() throws -> URL {
     let repo = try roadmapRepo()
     let r = WorkflowCheck.run(repo: repo.path)
     #expect(r.ok)
-    #expect(r.summary == "Agents only · roadmap 12 rows")
+    #expect(r.summary == "Agents only · roadmap 12 rows · plan 11 builds, 0 links")
+    // Its numbered rows are builds too; with no links, check says how to add them.
+    #expect(r.text.contains("Plan · app · from the roadmap's rows (docs/roadmap.md)"))
+    #expect(r.text.contains("roadmap.columns.depends"))
     #expect(r.text.contains("Roadmap · docs/roadmap.md on main"))
     #expect(r.text.contains("✓ 12 rows in 3 groups: 3 done, 1 next, 8 planned"))
     #expect(r.text.contains("line 11  Anytime pool: 1 row (0 done, 1 to do)"))

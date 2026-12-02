@@ -25,10 +25,10 @@ Chief Stew is a macOS 14+ menu-bar app, written only in Swift and built with Swi
 
 | Module | What's in it |
 |---|---|
-| `ChiefStewCore` | The contract types (`Event`, `StatusReport`, `SweepReport`), `RepoConfig`, the workflow engine (`WorkflowSpec`, `WorkflowEngine`, `WorkflowCheck`, `WorkflowInit`), `StatusClient`, `CommandRunner` (timeouts; never hangs on inherited pipes), `InboxReader`/`InboxWatcher`, `EventState` (`AgentTracker`, `EventGates`, `EventJournal`), the pure `Board.make` reducer, `NotificationPlanner`, `Emitter`, `ClaudeHooks` (the hook installer), `SetupPrompt`, `SourceUpdate`, and the roadmap (`RoadmapSpec`, `RoadmapReader`, `RoadmapPlan`, and `RepoView` for the window). All of it is unit-tested. |
+| `ChiefStewCore` | The contract types (`Event`, `StatusReport`, `SweepReport`), `RepoConfig`, the workflow engine (`WorkflowSpec`, `WorkflowEngine`, `WorkflowCheck`, `WorkflowInit`), `StatusClient`, `CommandRunner` (timeouts; never hangs on inherited pipes), `InboxReader`/`InboxWatcher`, `EventState` (`AgentTracker`, `EventGates`, `EventJournal`), the pure `Board.make` reducer, `NotificationPlanner`, `Emitter`, `ClaudeHooks` (the hook installer), `SetupPrompt`, `SourceUpdate`, the roadmap (`RoadmapSpec`, `RoadmapReader`, `RoadmapPlan`, and `RepoView` for the window), and the plan (`Build` and `BuildList`, `PlanSpec`, `PlanReader`, and `BuildGraph`, which joins the plan with status and computes unlocks and conditions). All of it is unit-tested. |
 | `ChiefStewUI` | The panel, the window's pages and the menu-bar label, as pure functions of a `Board`, rendered offscreen in tests |
 | `ChiefStew` | The app: `AppModel` (polling, inbox, notifications, updates), Settings, the Add Repo wizard |
-| `chiefstew-cli` | The bundled `chiefstew` command: `status`, `roadmap`, `check`, `init` and `prompt` (setup), `emit` (repo scripts), and `hook` (Claude Code) |
+| `chiefstew-cli` | The bundled `chiefstew` command: `status`, `plan` and `ready` (contract JSON for agents), `roadmap`, `check`, `init` and `prompt` (setup), `emit` (repo scripts), and `hook` (Claude Code) |
 
 ## Decisions that hold
 

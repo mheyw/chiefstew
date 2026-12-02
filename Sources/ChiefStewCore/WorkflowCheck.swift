@@ -11,7 +11,12 @@ public enum WorkflowCheck {
         public var text: String
     }
 
-    public static func run(repo: String, file: String? = nil) -> Result {
+    /// - Parameter client: runs a plan command (contract § 4d), the one thing `check` may run;
+    ///   pass one with the login PATH. The default uses this process's environment.
+    public static func run(
+        repo: String, file: String? = nil,
+        client: StatusClient = StatusClient(node: nil, environment: ProcessInfo.processInfo.environment)
+    ) -> Result {
         let repo = PathMatch.normalize(repo)
         let config = RepoConfig.load(repo: repo, file: file)
         var result = workflow(repo: repo, config: config, file: file)
@@ -28,6 +33,12 @@ public enum WorkflowCheck {
             result.text += "\n\n" + r.text
             result.summary += " · " + r.summary
             result.ok = result.ok && r.ok
+        }
+        if PlanReader.configured(c) {
+            let p = plan(repo: repo, config: c, client: client)
+            if !p.text.isEmpty { result.text += "\n\n" + p.text }
+            if !p.summary.isEmpty { result.summary += " · " + p.summary }
+            result.ok = result.ok && p.ok
         }
         return result
     }

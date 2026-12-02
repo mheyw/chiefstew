@@ -1,0 +1,588 @@
+@testable import ChiefStewCore
+import Foundation
+import Testing
+
+// The plan (contract § 4d, docs/workflow.md § Plan): Build objects, the three sources, the
+// graph joined with status, `check`'s Plan section and `prompt plan`.
+
+private func git(_ dir: URL, _ args: String...) throws {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+    p.arguments = ["-C", dir.path] + args
+    p.environment = [
+        "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@t", "GIT_COMMITTER_NAME": "t",
+        "GIT_COMMITTER_EMAIL": "t@t", "HOME": NSTemporaryDirectory(),
+    ]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try p.run()
+    p.waitUntilExit()
+}
+
+private func write(_ dir: URL, _ path: String, _ text: String) throws {
+    let url = dir.appendingPathComponent(path)
+    try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data(text.utf8).write(to: url)
+}
+
+private func commit(_ repo: URL, _ message: String) throws {
+    try git(repo, "add", ".")
+    try git(repo, "commit", "-q", "-m", message)
+}
+
+private func line(_ name: String, _ title: String, _ extra: String = "") -> String {
+    #"{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"\#(name)"},"spec":{"title":"\#(title)"\#(extra)}}"#
+}
+
+private func build(_ id: String, _ lifecycle: Lifecycle = .planned, _ deps: [String]? = nil) -> Build {
+    Build(id, BuildSpec(title: id, lifecycle: lifecycle, dependsOn: deps))
+}
+
+private func plan(_ builds: [Build]) -> Plan {
+    var p = Plan(source: .file("docs/plan.jsonl"))
+    for (i, b) in builds.enumerated() {
+        p.builds.append(b)
+        p.lines[b.id] = i + 1
+    }
+    return p
+}
+
+private func row(_ num: String, state: String = "Build", gates: [GateInfo] = [], branch: String? = nil) throws -> BuildRow {
+    let gatesJSON = gates.map { #"{"gate":"\#($0.gate)","status":"\#($0.status)"}"# }.joined(separator: ",")
+    let json = """
+        {"num":"\(num)","slug":"s\(num)","branch":"\(branch ?? "build/\(num)")","state":"\(state)","lastCommitAt":"2026-12-01T10:00:00Z","merged":false,
+         "phases":[{"n":1,"name":"Plan","status":"done"},{"n":2,"name":"Build","status":"active"}],"gates":[\(gatesJSON)]}
+        """
+    return try JSONDecoder().decode(BuildRow.self, from: Data(json.utf8))
+}
+
+private func snapshot(_ rows: [BuildRow]) -> RepoSnapshot {
+    var s = RepoSnapshot(path: "/Users/you/my-app")
+    s.status = StatusReport(builds: rows)
+    return s
+}
+
+private func ready(_ g: BuildGraph, _ id: String) -> Condition? { g.build(id)?.status?.condition("Ready") }
+private func blocked(_ g: BuildGraph, _ id: String) -> Condition? { g.build(id)?.status?.condition("Blocked") }
+
+// MARK: - Decoding
+
+@Test func theContractsExampleBuildDecodes() throws {
+    // The exact line in docs/event-contract.md § 4d, so the doc and the decoder can't drift.
+    let docs = URL(fileURLWithPath: #filePath).deletingLastPathComponent().deletingLastPathComponent()
+        .deletingLastPathComponent().appendingPathComponent("docs/event-contract.md")
+    let text = try String(contentsOf: docs, encoding: .utf8)
+    let example = try #require(text.components(separatedBy: "\n").first { $0.hasPrefix(#"{"apiVersion":"chiefstew/v1","kind":"Build""#) })
+    let p = PlanParser.jsonl(example)
+    #expect(p.skipped.isEmpty && p.warnings.isEmpty)
+    let b = try #require(p.builds.first)
+    #expect(b.id == "013")
+    #expect(b.spec.title == "Saved cards")
+    #expect(b.spec.lifecycle == .next)
+    #expect(b.spec.dependsOn == ["012"])
+    #expect(b.metadata.labels == ["area": "checkout"])
+}
+
+@Test func everyFieldOfABuildIsRead() throws {
+    let text = #"""
+        {"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"012","labels":{"area":"checkout"},"annotations":{"owner":"you"}},"spec":{"title":"Checkout flow","summary":"Pay in one step","lifecycle":"done","note":"Shipped early","doneAt":"2026-09-12","group":"Stage 2 · Checkout","dependsOn":["011","other-app:007","011"]},"status":{"live":true}}
+        """#
+    let b = try #require(PlanParser.jsonl(text).builds.first)
+    #expect(b.metadata == ObjectMeta(name: "012", labels: ["area": "checkout"], annotations: ["owner": "you"]))
+    #expect(b.spec == BuildSpec(
+        title: "Checkout flow", summary: "Pay in one step", lifecycle: .done, note: "Shipped early",
+        doneAt: "2026-09-12", group: "Stage 2 · Checkout", dependsOn: ["011", "other-app:007"]))
+    // Status is computed, never read.
+    #expect(b.status == nil)
+}
+
+@Test func badLinesAreSkippedWithTheirReasonNeverFatal() {
+    let text = [
+        line("011", "Cart summary"),
+        "",
+        "not json",
+        #"{"apiVersion":"chiefstew/v2","kind":"Build","metadata":{"name":"x"},"spec":{"title":"x"}}"#,
+        #"{"apiVersion":"chiefstew/v1","kind":"Gate","metadata":{"name":"x"},"spec":{"title":"x"}}"#,
+        #"{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":12},"spec":{"title":"x"}}"#,
+        #"{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"—"},"spec":{"title":"x"}}"#,
+        #"{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"013"},"spec":{}}"#,
+        #"{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"014"},"spec":{"title":"x","dependsOn":"011"}}"#,
+        line("015", "Gift wrap", #","lifecycle":"someday","dependsOn":["011","not an id"],"doneAt":"soon","colour":"red""#),
+        line("011", "Again"),
+    ].joined(separator: "\n")
+    let p = PlanParser.jsonl(text)
+    #expect(p.builds.map(\.id) == ["011", "015"])
+    #expect(p.lines == ["011": 1, "015": 10])
+    #expect(p.skipped.map(\.line) == [3, 4, 5, 6, 7, 8, 9])
+    #expect(p.skipped[0].message == "not JSON")
+    #expect(p.skipped[1].message.contains("only chiefstew/v1 Build is read"))
+    #expect(p.skipped[3].message.contains("as a string"))
+    #expect(p.skipped[5].message == "013: spec.title is required")
+    #expect(p.skipped[6].message.contains("dependsOn must be a list"))
+    // An unknown lifecycle is read as planned and reported, not dropped.
+    let gift = try! #require(p.builds.last)
+    #expect(gift.spec.lifecycle == .planned)
+    #expect(gift.spec.dependsOn == ["011"])
+    #expect(p.warnings.count == 4)
+    #expect(p.warnings.allSatisfy { $0.line == 10 })
+    #expect(p.duplicates == [Roadmap.Duplicate(num: "011", line: 11, firstLine: 1)])
+}
+
+@Test func aBuildListEncodesAsTheContractShape() throws {
+    var b = build("013", .next, ["012"])
+    b.metadata.namespace = "my-app"
+    b.status = BuildStatus(live: false, unlocks: ["016"], conditions: [.init(type: "Ready", status: .false, reason: "DependsOn", message: "waits for 012")])
+    let json = BuildList(items: [b], generatedAt: iso("2026-12-02T10:00:00Z")).json()
+    let o = try #require(try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any])
+    #expect(o["apiVersion"] as? String == "chiefstew/v1" && o["kind"] as? String == "BuildList")
+    #expect((o["metadata"] as? [String: Any])?["generatedAt"] as? String == "2026-12-02T10:00:00Z")
+    let item = try #require((o["items"] as? [[String: Any]])?.first)
+    #expect((item["metadata"] as? [String: Any])?["namespace"] as? String == "my-app")
+    let status = try #require(item["status"] as? [String: Any])
+    #expect(status["unlocks"] as? [String] == ["016"])
+    // Nothing that isn't known is printed as a placeholder.
+    #expect(status["agents"] == nil && status["state"] == nil)
+    let cond = try #require((status["conditions"] as? [[String: Any]])?.first)
+    #expect(cond["status"] as? String == "False" && cond["reason"] as? String == "DependsOn")
+    // And it reads back as a plan command's output.
+    let back = try BuildList.parse(Data(json.utf8)).get()
+    #expect(back.builds.first?.1.build?.id == "013")
+}
+
+// MARK: - The description
+
+@Test func planSpecIsAFileOrACommand() throws {
+    #expect(try PlanSpec.parse(["file": "docs/plan.jsonl"]).get().spec == .file("docs/plan.jsonl"))
+    let c = try PlanSpec.parse(["command": ["./scripts/plan.sh", "--json"], "colour": 1]).get()
+    #expect(c.spec == .command(["./scripts/plan.sh", "--json"]))
+    #expect(c.warnings.map(\.path) == ["plan.colour"])
+    for bad: Any in [["file": "a", "command": ["b"]], [:] as [String: Any], ["file": "/abs.jsonl"], ["file": "../x"], ["command": []], "docs/plan.jsonl"] {
+        guard case .failure = PlanSpec.parse(bad) else { Issue.record("expected a problem for \(bad)"); continue }
+    }
+}
+
+@Test func repoConfigReadsPlanAndIdWithoutBreakingAnythingElse() throws {
+    let repo = try tempDir().appendingPathComponent("my-app")
+    try write(repo, ".chiefstew.json", #"{ v: 1, id: "my-app-id", workflow: { builds: { from: "worktrees" } }, plan: { file: "docs/plan.jsonl" } }"#)
+    let c = try RepoConfig.load(repo: repo.path).get()
+    #expect(c.plan == .file("docs/plan.jsonl"))
+    #expect(c.repoID(repo: repo.path) == "my-app-id")
+    #expect(c.unknownKeys.isEmpty)
+
+    // A bad plan or id is reported, and status still works.
+    try write(repo, ".chiefstew.json", #"{ v: 1, id: "My App!", workflow: { builds: { from: "worktrees" } }, plan: { file: "/x" } }"#)
+    let bad = try RepoConfig.load(repo: repo.path).get()
+    #expect(bad.workflow != nil && bad.plan == nil)
+    #expect(bad.planProblem?.contains("plan.file") == true)
+    #expect(bad.warnings.map(\.path) == ["id"])
+    #expect(bad.repoID(repo: repo.path) == "my-app")
+}
+
+// MARK: - The markdown roadmap
+
+private let roadmapText = """
+    ## Stage 2 · Checkout
+
+    | #   | Build          | Status                          | Depends     | Summary              |
+    | --- | -------------- | ------------------------------- | ----------- | -------------------- |
+    | 011 | cart_summary   | Done 2026-09-12                 |             | A total before paying |
+    | 012 | checkout_flow  | In progress                     | 011         |                      |
+    | 013 | saved_cards    | Next (waits for 012 and 014.)   |             |                      |
+    | 014 | gift_wrap      | Planned                         | 011, other-app:007 |               |
+    | —   | promo_codes    | an idea                         |             |                      |
+
+    ## Stage 3 · Accounts
+
+    | #   | Build          | Status                          |
+    | --- | -------------- | ------------------------------- |
+    | 020 | sign_in        | Planned, after 999              |
+    """
+
+private func roadmapSpec(depends: Bool = true, match: Bool = true) throws -> RoadmapSpec {
+    var columns: [String: Any] = ["num": "#", "name": "Build", "status": "Status", "summary": "Summary"]
+    if depends { columns["depends"] = "Depends" }
+    var json: [String: Any] = [
+        "file": "docs/roadmap.md", "group": ["match": "^(?<name>Stage \\d+)"], "columns": columns,
+        "status": ["done": "^Done(?: (?<date>[\\d-]+))?", "active": "^In progress", "next": "^Next", "planned": "^Planned"],
+    ]
+    if match { json["depends"] = ["match": "(?:waits for|after) (?<ids>.+)"] }
+    return try RoadmapSpec.parse(json).get()
+}
+
+@Test func idsInTextAreReadByTheIdRule() {
+    #expect(RoadmapParser.ids(in: "012, 014") == ["012", "014"])
+    #expect(RoadmapParser.ids(in: "012 and 014.") == ["012", "and", "014"])
+    #expect(RoadmapParser.ids(in: "other-app:007; R07 + 012") == ["other-app:007", "R07", "012"])
+    #expect(RoadmapParser.ids(in: "—").isEmpty)
+}
+
+@Test func roadmapDependsAndSummaryColumnsAndProse() throws {
+    let r = RoadmapParser.parse(roadmapText, try roadmapSpec())
+    // A table without the optional columns is still read.
+    #expect(r.groups.map(\.name) == ["Stage 2", "Stage 3"])
+    #expect(r.skipped.isEmpty)
+    let rows = Dictionary(r.rows.compactMap { row in row.num.map { ($0, row) } }, uniquingKeysWith: { a, _ in a })
+    #expect(rows["011"]?.summary == "A total before paying")
+    #expect(rows["012"]?.depends == ["011"])
+    #expect(rows["014"]?.depends == ["011", "other-app:007"])
+    // In prose, only words with a digit are IDs.
+    #expect(rows["013"]?.statusDepends == ["012", "014"])
+    #expect(rows["020"]?.statusDepends == ["999"])
+
+    let p = PlanParser.builds(from: r)
+    #expect(p.builds.map(\.id) == ["011", "012", "013", "014", "020"])
+    let b = Dictionary(p.builds.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    #expect(b["011"]?.spec == BuildSpec(title: "cart_summary", summary: "A total before paying", lifecycle: .done, note: "Done 2026-09-12", doneAt: "2026-09-12", group: "Stage 2"))
+    #expect(b["013"]?.spec.dependsOn == ["012", "014"])
+    #expect(b["013"]?.spec.lifecycle == .next)
+    #expect(p.fromProse == ["013": ["012", "014"], "020": ["999"]])
+    #expect(p.lines["020"] == 15)
+}
+
+@Test func dependsMatchNeedsAnIdsGroup() {
+    let json: [String: Any] = ["file": "r.md", "columns": ["num": "#", "depends": " "], "depends": ["match": "waits for (.+)"]]
+    guard case .failure(let p) = RoadmapSpec.parse(json) else { Issue.record("expected problems"); return }
+    #expect(p.list.map(\.path) == ["roadmap.columns.depends", "roadmap.depends.match"])
+}
+
+// MARK: - The plan file and command
+
+private func planRepo(_ planText: String, config: String? = nil) throws -> URL {
+    let repo = try tempDir().appendingPathComponent("my-app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, "docs/plan.jsonl", planText)
+    try write(repo, ".chiefstew.json", config ?? #"{ v: 1, plan: { file: "docs/plan.jsonl" } }"#)
+    try commit(repo, "init")
+    return repo
+}
+
+private let planText = [
+    line("011", "Cart summary", #","lifecycle":"done""#),
+    line("012", "Checkout flow", #","lifecycle":"active","dependsOn":["011"]"#),
+    line("013", "Saved cards", #","lifecycle":"next","dependsOn":["012"]"#),
+    line("014", "Gift wrap", #","dependsOn":["011"]"#),
+].joined(separator: "\n") + "\n"
+
+@Test func thePlanFileIsReadFromGitWithItsRevision() throws {
+    let repo = try planRepo(planText)
+    // Uncommitted edits don't change what's read.
+    try write(repo, "docs/plan.jsonl", "junk\n")
+    let p = try PlanReader.readFile(repo: repo.path, file: "docs/plan.jsonl").get()
+    #expect(p.builds.map(\.id) == ["011", "012", "013", "014"])
+    #expect(p.ref == "main" && !p.blob.isEmpty && p.commit.count == 40 && p.bytes > 0)
+    #expect(p.annotations == ["chiefstew/ref": "main", "chiefstew/commit": p.commit, "chiefstew/blob": p.blob])
+    #expect(PlanReader.fileBlob(repo: repo.path, file: "docs/plan.jsonl") == p.blob)
+
+    guard case .failure(let missing) = PlanReader.readFile(repo: repo.path, file: "docs/nope.jsonl") else { Issue.record("expected a problem"); return }
+    #expect(missing.message == "docs/nope.jsonl isn't on main")
+
+    try write(repo, "docs/plan.jsonl", String(repeating: "x", count: WorkflowEngine.maxFile + 1))
+    try commit(repo, "big")
+    guard case .failure(let big) = PlanReader.readFile(repo: repo.path, file: "docs/plan.jsonl") else { Issue.record("expected a problem"); return }
+    #expect(big.message.contains("the limit is 256 KB"))
+}
+
+private func commandClient(_ dir: URL, script: String, timeout: TimeInterval = 20) throws -> StatusClient {
+    try write(dir, "scripts/plan.sh", "#!/bin/sh\n" + script)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: dir.appendingPathComponent("scripts/plan.sh").path)
+    var c = StatusClient(login: LoginEnvironment(node: nil, path: "/usr/bin:/bin", nodeVersion: nil), base: ["HOME": "/tmp"])
+    c.statusTimeout = timeout
+    return c
+}
+
+@Test func thePlanCommandPrintsABuildList() throws {
+    let dir = try tempDir()
+    let list = #"{"apiVersion":"chiefstew/v1","kind":"BuildList","items":[\#(line("012", "Checkout flow")),{"kind":"Build"},\#(line("013", "Saved cards", #","dependsOn":["012"]"#))]}"#
+    try write(dir, "out.json", list)
+    let client = try commandClient(dir, script: "cat \"\(dir.path)/out.json\"\n[ \"$GIT_OPTIONAL_LOCKS\" = 0 ] || exit 3\n")
+    let p = try PlanReader.runCommand(repo: dir.path, argv: ["./scripts/plan.sh"], client: client).get()
+    #expect(p.source == .command(["./scripts/plan.sh"]))
+    #expect(p.builds.map(\.id) == ["012", "013"])
+    #expect(p.lines == ["012": 1, "013": 3])
+    #expect(p.skipped.map(\.line) == [2])
+}
+
+@Test func aPlanCommandThatFailsTimesOutOrPrintsTheWrongThingIsAProblem() throws {
+    let dir = try tempDir()
+    let text = try commandClient(dir, script: "echo hello\n")
+    guard case .failure(let t) = PlanReader.runCommand(repo: dir.path, argv: ["./scripts/plan.sh"], client: text) else { Issue.record("expected a problem"); return }
+    #expect(t.message.contains("printed text, not JSON"))
+
+    let wrong = try commandClient(dir, script: #"echo '{"v":1,"builds":[]}'"# + "\n")
+    guard case .failure(let w) = PlanReader.runCommand(repo: dir.path, argv: ["./scripts/plan.sh"], client: wrong) else { Issue.record("expected a problem"); return }
+    #expect(w.message.contains("other than a chiefstew/v1 BuildList"))
+
+    let slow = try commandClient(dir, script: "sleep 5\n", timeout: 0.3)
+    guard case .failure(let s) = PlanReader.runCommand(repo: dir.path, argv: ["./scripts/plan.sh"], client: slow) else { Issue.record("expected a problem"); return }
+    #expect(s.message.contains("timed out"))
+
+    guard case .failure(let m) = PlanReader.runCommand(repo: dir.path, argv: ["./scripts/nope.sh"], client: slow) else { Issue.record("expected a problem"); return }
+    #expect(m.message.contains("not found"))
+}
+
+@Test func planWinsOverTheRoadmapAndTheRoadmapIsTheFallback() throws {
+    let repo = try planRepo(planText, config: ##"{ v: 1, plan: { file: "docs/plan.jsonl" }, roadmap: { file: "docs/roadmap.md", columns: { num: "#" } } }"##)
+    try write(repo, "docs/roadmap.md", "| # |\n| - |\n| 099 |\n")
+    try commit(repo, "roadmap")
+    let client = StatusClient(node: nil, environment: [:])
+    let c = try RepoConfig.load(repo: repo.path).get()
+    #expect(try PlanReader.read(repo: repo.path, config: c, client: client)?.get().source == .file("docs/plan.jsonl"))
+    var roadmapOnly = c
+    roadmapOnly.plan = nil
+    let r = try #require(try PlanReader.read(repo: repo.path, config: roadmapOnly, client: client)?.get())
+    #expect(r.source == .roadmap("docs/roadmap.md") && r.builds.map(\.id) == ["099"])
+    #expect(PlanReader.read(repo: repo.path, config: RepoConfig(status: nil, sweep: nil, source: .none), client: client) == nil)
+}
+
+// MARK: - The graph
+
+@Test func liveWinsAndLiveBuildsNotInThePlanAreAdded() throws {
+    let p = plan([build("011", .done), build("012", .planned, ["011"]), build("013", .next, ["012"])])
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([try row("012", state: "Plan ready"), try row("fix-typo")]))
+    #expect(g.builds.map(\.id) == ["011", "012", "013", "fix-typo"])
+    let live = try #require(g.build("012")?.status)
+    #expect(live.live && live.inPlan && live.state == "Plan ready" && live.phase == "Build" && live.gatesWaiting == 0)
+    #expect(live.agents == nil)
+    #expect(ready(g, "012") == Condition(type: "Ready", status: .false, reason: "Live", message: "in progress: Plan ready"))
+    #expect(g.build("012")?.status?.condition("NeedsReview")?.reason == "NoGateWaiting")
+    let extra = try #require(g.build("fix-typo"))
+    #expect(extra.status?.inPlan == false && extra.status?.live == true && extra.spec.lifecycle == .active)
+    #expect(g.builds.allSatisfy { $0.metadata.namespace == "my-app" })
+    // 013 waits on 012, which is live even though the plan says planned.
+    #expect(blocked(g, "013") == Condition(type: "Blocked", status: .true, reason: "DependsOn", message: "012 is in progress"))
+    #expect(ready(g, "013")?.message == "waits for 012")
+    #expect(g.build("011")?.status?.unlocks == ["012"])
+    #expect(g.ready.isEmpty)
+}
+
+@Test func everyConditionAndReason() throws {
+    let p = plan([
+        build("001", .done),
+        build("002", .folded),
+        build("003", .dropped),
+        build("010", .planned),                         // nothing to wait for
+        build("011", .next, ["001", "002"]),            // all done
+        build("012", .planned, ["010", "099"]),         // blocked beats unknown
+        build("013", .planned, ["003"]),                // a dropped dependency
+        build("014", .planned, ["001", "099"]),         // unknown
+        build("015", .planned, ["other-app:007"]),      // another repo
+        build("016", .planned, ["my-app:001"]),         // this repo, written in full
+        build("017", .active),                          // marked active, not live
+        build("020", .planned, ["021"]),                // a cycle
+        build("021", .planned, ["020"]),
+        build("022", .planned, ["022"]),                // depends on itself
+    ])
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([]))
+    func r(_ id: String) -> (Condition.State?, String?) { (ready(g, id)?.status, ready(g, id)?.reason) }
+    #expect(r("001") == (.false, "Lifecycle"))
+    #expect(ready(g, "002")?.message == "folded")
+    #expect(r("003") == (.false, "Lifecycle"))
+    #expect(blocked(g, "001")?.status == .false)
+    #expect(r("010") == (.true, "NoDependencies"))
+    #expect(r("011") == (.true, "DependenciesDone"))
+    #expect(ready(g, "011")?.message == "001 and 002 are done")
+    #expect(r("012") == (.false, "DependsOn"))
+    #expect(blocked(g, "012")?.message == "010 is planned")
+    #expect(r("013") == (.false, "DependencyDropped"))
+    #expect(blocked(g, "013") == Condition(type: "Blocked", status: .true, reason: "DependencyDropped", message: "003 was dropped"))
+    #expect(r("014") == (.unknown, "UnknownDependency"))
+    #expect(blocked(g, "014")?.status == .unknown)
+    #expect(r("015") == (.unknown, "OtherRepo"))
+    #expect(r("016") == (.true, "DependenciesDone"))
+    #expect(r("017") == (.false, "Lifecycle"))
+    #expect(r("020") == (.false, "Cycle") && r("021") == (.false, "Cycle") && r("022") == (.false, "Cycle"))
+    #expect(ready(g, "020")?.message == "in a cycle: 020 → 021 → 020")
+    #expect(g.cycles == [["020", "021"], ["022"]])
+    #expect(g.unknown == [.init(from: "012", to: "099"), .init(from: "014", to: "099")])
+    #expect(g.otherRepo == [.init(from: "015", to: "other-app:007")])
+    #expect(g.ready.map(\.id) == ["010", "011", "016"])
+    #expect(g.build("010")?.status?.unlocks == ["012"])
+    // NeedsReview only says something about live builds.
+    #expect(g.builds.allSatisfy { $0.status?.condition("NeedsReview") == nil })
+}
+
+@Test func aWaitingGateNeedsReview() throws {
+    let gate = try JSONDecoder().decode(GateInfo.self, from: Data(#"{"gate":"review","status":"waiting"}"#.utf8))
+    let g = BuildGraph.make(plan: plan([build("012")]), repoID: "my-app", snapshot: snapshot([try row("012", gates: [gate])]))
+    #expect(g.build("012")?.status?.condition("NeedsReview") == Condition(type: "NeedsReview", status: .true, reason: "GateWaiting", message: "Review gate waiting"))
+    #expect(g.build("012")?.status?.gatesWaiting == 1)
+}
+
+@Test func withoutStatusNothingIsCalledReady() {
+    var s = RepoSnapshot(path: "/Users/you/my-app")
+    s.statusError = RepoError(message: "status: timed out after 20 s", since: Date())
+    let g = BuildGraph.make(plan: plan([build("010"), build("011", .done)]), repoID: "my-app", snapshot: s)
+    #expect(ready(g, "010")?.status == .unknown && ready(g, "010")?.reason == "StatusUnavailable")
+    #expect(ready(g, "011")?.reason == "Lifecycle")
+    #expect(g.ready.isEmpty)
+    // A repo with no status at all (agents only) has nothing live, so its plan decides.
+    #expect(BuildGraph.make(plan: plan([build("010")]), repoID: "my-app", snapshot: RepoSnapshot(path: "/x")).ready.count == 1)
+}
+
+@Test func agentsComeFromTheBoardWhenThereIsOne() throws {
+    var r = try row("012")
+    r.worktree = "/Users/you/my-app/.claude/worktrees/012"
+    let snap = snapshot([r, try row("013")])
+    let agent = AgentState(session: "s1", repo: snap.path, path: r.worktree!, lastEventAt: Date(), lastKind: "agent.stopped")
+    let board = Board.make(repos: [snap], agents: [agent], now: Date())
+    let g = BuildGraph.make(plan: plan([build("012"), build("013")]), repoID: "my-app", snapshot: snap, board: board)
+    #expect(g.build("012")?.status?.agents == 1)
+    #expect(g.build("013")?.status?.agents == 0)
+}
+
+@Test func aFilePlansRevisionIsOnEveryItem() throws {
+    var p = plan([build("012")])
+    p.ref = "main"
+    p.commit = "abc"
+    p.blob = "def"
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: snapshot([try row("fix-typo")]))
+    #expect(g.build("012")?.metadata.annotations == ["chiefstew/ref": "main", "chiefstew/commit": "abc", "chiefstew/blob": "def"])
+    #expect(g.build("fix-typo")?.metadata.annotations == nil)
+}
+
+// MARK: - check and prompt
+
+@Test func checkExplainsThePlan() throws {
+    let text = planText + [
+        "oops",
+        line("015", "Loop a", #","dependsOn":["016","099","other-app:007"]"#),
+        line("016", "Loop b", #","dependsOn":["015"]"#),
+    ].joined(separator: "\n")
+    let repo = try planRepo(text)
+    let r = WorkflowCheck.run(repo: repo.path)
+    #expect(!r.ok)
+    #expect(r.summary.hasSuffix("plan 6 builds, 7 links"))
+    #expect(r.text.contains("Plan · my-app · from docs/plan.jsonl on main"))
+    #expect(r.text.contains("✓ 6 builds, 7 links (dependsOn): 1 done, 1 in progress, 1 next, 3 planned"))
+    #expect(r.text.contains("line 3  013 Saved cards · next  ← 012"))
+    #expect(r.text.contains("line 5: not JSON"))
+    #expect(r.text.contains("015 → 099 (line 6)"))
+    #expect(r.text.contains("015 → other-app:007 (line 6)"))
+    #expect(r.text.contains("015 → 016 → 015"))
+
+    // A clean plan passes.
+    let clean = try planRepo(planText)
+    #expect(WorkflowCheck.run(repo: clean.path).ok)
+}
+
+@Test func checkSaysHowToAddLinksToARoadmap() throws {
+    let repo = try tempDir().appendingPathComponent("my-app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, "docs/roadmap.md", roadmapText)
+    try write(repo, ".chiefstew.json", ##"{ v: 1, roadmap: { file: "docs/roadmap.md", columns: { num: "#", name: "Build", status: "Status" } } }"##)
+    try commit(repo, "init")
+    let plain = WorkflowCheck.run(repo: repo.path)
+    #expect(plain.ok)
+    #expect(plain.text.contains("✓ 5 builds, 0 links"))
+    #expect(plain.text.contains("roadmap.columns.depends"))
+
+    try write(repo, ".chiefstew.json", ##"{ v: 1, roadmap: { file: "docs/roadmap.md", columns: { num: "#", name: "Build", status: "Status", depends: "Depends" }, depends: { match: "(?:waits for|after) (?<ids>.+)" } } }"##)
+    let linked = WorkflowCheck.run(repo: repo.path)
+    #expect(!linked.ok)
+    #expect(linked.text.contains("020 → 999 (line 15)"))
+    #expect(linked.text.contains("014 → other-app:007"))
+    #expect(linked.text.contains("roadmap.depends.match found IDs that aren't rows"))
+    #expect(linked.text.contains("line 7  013 saved_cards · planned  ← 012, 014"))
+}
+
+@Test func planPromptCarriesTheFormatAndSection4d() {
+    let contract = "## 4. Status\n\n### 4c. Roadmap\n\nroadmap text\n\n### 4d. Plan\n\nBuild objects\n\n#### A Build\n\nfields\n\n## 5. Sweep\n\nsweep"
+    let p = SetupPrompt.plan(repo: "/Users/you/my-app", config: RepoConfig(status: nil, sweep: nil, source: .none), contract: contract, workflowDoc: "THE FORMAT", cli: "/Applications/Chief Stew.app/Contents/Helpers/chiefstew")
+    #expect(p.contains("Describe this repo's (my-app) plan"))
+    #expect(p.contains("THE FORMAT"))
+    #expect(p.contains("### 4d. Plan\n\nBuild objects\n\n#### A Build\n\nfields"))
+    #expect(!p.contains("roadmap text") && !p.contains("sweep"))
+    #expect(p.contains("'/Applications/Chief Stew.app/Contents/Helpers/chiefstew' ready"))
+}
+
+@Test func registeredReposComeFromDefaultsOrTheEnvironment() throws {
+    // The registration domain is never written to disk, so the test leaves no plist behind.
+    let defaults = try #require(UserDefaults(suiteName: "chiefstew-tests"))
+    defaults.register(defaults: [RegisteredRepos.key: ["/Users/you/my-app"]])
+    #expect(RegisteredRepos.load(environment: [:], defaults: defaults) == ["/Users/you/my-app"])
+    #expect(RegisteredRepos.load(environment: ["CHIEFSTEW_REPOS": "/a:/b"], defaults: defaults) == ["/a", "/b"])
+    #expect(RegisteredRepos.load(environment: [:], defaults: nil).isEmpty)
+}
+
+// MARK: - Links tables and depends cells
+
+@Test func aDependsCellIsTheIdsAtItsStart() {
+    #expect(RoadmapParser.dependsCell("012, 014") == ["012", "014"])
+    #expect(RoadmapParser.dependsCell("011✓ 014✓ — **good to go**; started") == ["011", "014"])
+    #expect(RoadmapParser.dependsCell("012 (order: after 020)") == ["012"])
+    #expect(RoadmapParser.dependsCell("011✓ ~~013~~ (merged) 015✓ — done") == ["011", "015"])
+    #expect(RoadmapParser.dependsCell("016 + sign-off") == ["016"])
+    #expect(RoadmapParser.dependsCell("021 ✓") == ["021"])
+    #expect(RoadmapParser.dependsCell("— (none)").isEmpty)
+    #expect(RoadmapParser.dependsCell("011 and other-app:007.") == ["011", "other-app:007"])
+}
+
+private let linkedRoadmap = """
+    ## Order of work
+
+    | #   | Build         | Needs                   |
+    | --- | ------------- | ----------------------- |
+    | 012 | checkout_flow | 011✓                    |
+    | 013 | saved_cards   | 012 (order: after 020)  |
+
+    | #   | Build         | Needs and notes                |
+    | --- | ------------- | ------------------------------ |
+    | 013 | saved_cards   | 014 — after the design review  |
+    | 016 | ghost         | 012                            |
+    | 017 | old_idea      | **replaced by 013** — skip     |
+
+    ## Stage 2
+
+    | #   | Build          | Status      |
+    | --- | -------------- | ----------- |
+    | 011 | cart_summary   | Done        |
+    | 012 | checkout_flow  | Next        |
+    | 013 | saved_cards    | Planned     |
+    | 014 | gift_wrap      | Planned     |
+    | 017 | old_idea       | Planned     |
+    """
+
+@Test func linksTablesAddDependenciesToRowsReadElsewhere() throws {
+    let json: [String: Any] = [
+        "file": "docs/roadmap.md", "group": ["match": "^(?<name>Stage \\d+)"],
+        "columns": ["num": "#", "name": "Build", "status": "Status", "depends": ["Needs", "Needs and notes"]],
+        "status": ["done": "^Done", "next": "^Next", "planned": "^Planned"],
+        "depends": ["section": "Order of work"],
+    ]
+    let spec = try RoadmapSpec.parse(json).get()
+    let r = RoadmapParser.parse(linkedRoadmap, spec)
+    // The links tables are never groups or rows.
+    #expect(r.groups.map(\.name) == ["Stage 2"])
+    #expect(r.skipped.count == 2 && r.skipped.allSatisfy { $0.reason.contains("a links table") })
+    #expect(r.linkRows == 5)
+    #expect(r.links["013"] == ["012", "014"])
+    let p = PlanParser.builds(from: r)
+    let deps = Dictionary(p.builds.map { ($0.id, $0.spec.dependsOn ?? []) }, uniquingKeysWith: { a, _ in a })
+    #expect(deps["012"] == ["011"])
+    #expect(deps["013"] == ["012", "014"])
+    // "replaced by 013": a word with no digit is an ID only if it's a build's.
+    #expect(deps["017"] == [])
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: RepoSnapshot(path: "/x"))
+    #expect(g.ready.map(\.id) == ["012", "014", "017"])
+
+    // depends.section needs a depends column to read.
+    guard case .failure(let e) = RoadmapSpec.parse(["file": "r.md", "columns": ["num": "#"], "depends": ["section": "Order"]]) else {
+        Issue.record("expected a problem"); return
+    }
+    #expect(e.list.map(\.path) == ["roadmap.depends.section"])
+}
+
+@Test func checkListsLinksForIdsThatArentBuilds() throws {
+    let repo = try tempDir().appendingPathComponent("my-app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, "docs/roadmap.md", linkedRoadmap)
+    try write(repo, ".chiefstew.json", ##"{ v: 1, roadmap: { file: "docs/roadmap.md", group: { match: "^(?<name>Stage \\d+)" }, columns: { num: "#", name: "Build", status: "Status", depends: ["Needs", "Needs and notes"] }, depends: { section: "Order of work" } } }"##)
+    try commit(repo, "init")
+    let r = WorkflowCheck.run(repo: repo.path)
+    #expect(!r.ok)
+    #expect(r.text.contains("Links tables (\"Order of work\"): 5 rows read, links for 4 IDs"))
+    #expect(r.text.contains("line 11 016 ← 012"))
+}

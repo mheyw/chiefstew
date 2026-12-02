@@ -216,6 +216,7 @@ private let typical = """
     let blocks = text.components(separatedBy: "```json5\n").dropFirst().map { $0.components(separatedBy: "```")[0] }
     #expect(blocks.count >= 3)
     var roadmaps = 0
+    var plans = 0
     for block in blocks {
         let json = try #require(try JSONSerialization.jsonObject(with: Data(block.utf8), options: [.json5Allowed]) as? [String: Any])
         // A roadmap example elides its workflow (`{ /* … */ }`).
@@ -228,8 +229,13 @@ private let typical = """
             roadmaps += 1
             if case .failure(let p) = RoadmapSpec.parse(r) { Issue.record("\(p)") }
         }
+        if let p = json["plan"] {
+            plans += 1
+            if case .failure(let e) = PlanSpec.parse(p) { Issue.record("\(e)") }
+        }
     }
-    #expect(roadmaps >= 1)
+    #expect(roadmaps >= 2)
+    #expect(plans >= 1)
 }
 
 @Test func gateNamesAreTidied() {

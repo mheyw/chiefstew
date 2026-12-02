@@ -170,7 +170,9 @@ Use a `"status"` command instead: an argv list for a program that prints contrac
 | `file` | yes | A markdown file, relative to the repo root, read from git (contract §4c says which branch). 256 KB at most; a bigger file is reported, not cut short. |
 | `section` | no | Only read under this heading (§ Finding the text; it matches the start of the heading text, so `Stage 1` also matches `Stage 10`). |
 | `group.match` | no | A regex on heading text, at any level. A table belongs to the closest heading above it that matches, looking only at the headings it sits under (the nearest heading at each higher level). A table with no matching heading above it is skipped. A named group `name` gives the name shown; otherwise the whole heading is used. A regex can have only one group called `name`, so for several kinds of heading, choose them with a lookahead: `^(?=Stage|Pool)(?:Stage \\d+: )?(?<name>[^·]+)`. Without `group`, every table is read as one group. |
-| `columns` | yes | The header text of the `num` column (required), and of `name` and `status`, matched case-insensitively after trimming. A table is read only if its header has every column named here. |
+| `columns` | yes | The header text of the `num` column (required), and of `name` and `status`, matched case-insensitively after trimming. A table is read only if its header has every one of these three named here. `depends` and `summary` are optional per table (§ Plan): a table without them is still read. |
+| `depends.match` | no | A regex on the status text with a named group `ids`, for links the file states in prose (§ Plan). |
+| `depends.section` | no | A heading whose tables only list links (§ Plan). Needs `columns.depends`. |
 | `status` | no | Regexes on the status text: `dropped`, `folded`, `done`, `active`, `next`, `planned`, tried in that order, first match wins. A named group `date` (ISO 8601 or `YYYY-MM-DD`) on `done` dates the row. Text that matches none of them, or an empty cell, means **planned** as well; a `planned` rule says that's meant, so `chiefstew check` lists only status text no rule explains. |
 
 Every cell is read as plain text: markdown emphasis, code and links are removed before anything is matched. Headings and tables inside ``` fences are ignored. A row's `num` must look like an ID (letters, digits, `.`, `_`, `-`, starting with a letter or digit). A row whose `num` doesn't (empty, `—`, `TBD`) is kept as **unnumbered**: it's shown in its group, never joined to status and never treated as a duplicate.
@@ -193,6 +195,51 @@ Builds found with `builds.from: worktrees` use the worktree's folder name as the
 
 If a `num` appears twice in groups that are read, the first row wins, and both `chiefstew check` and the roadmap say where the second one is. `chiefstew check` also lists, per group, the rows read; the tables skipped and why; status text that matched no rule; unnumbered rows; and unknown keys, including misspelled top-level ones (`roadmp`).
 
+## Plan: what waits on what
+
+A plan says what each build depends on, so Chief Stew can tell what's **ready to start now** (`chiefstew ready`) and what each build unlocks. The objects and every rule are in the contract, § 4d. There are three ways to give one, lightest first.
+
+**1. Links on the roadmap.** A roadmap's numbered rows are already builds (title from `name`, lifecycle from `status`, group from the heading). Give them links in any of three ways:
+
+```json5
+{
+  "v": 1,
+  "roadmap": {
+    "file": "docs/roadmap.md",
+    "columns": { "num": "#", "name": "Build", "status": "Status", "depends": "Depends", "summary": "Summary" },
+    "depends": { "match": "waits for (?<ids>.+)" },  // reads "Next (waits for 012 and 014)"
+  },
+}
+```
+
+- `columns.depends`: a cell listing the IDs a row depends on, e.g. `012, 014`. It can name several headers (`["Depends", "Depends and notes"]`); a table's first one present is used. The IDs are read from the start of the cell: struck-through text and `(…)` notes are dropped, then IDs are read until the first word that isn't one, skipping commas, `and` and `✓` marks. So `011✓ 014✓ — ready` is `011` and `014`, and `012 (order: after 020)` is `012`. An ID is letters, digits, `.`, `_` and `-`, optionally `other-id:` first for another repo's build; a word with no digit counts only if it's a row's ID, so "replaced by 013" is no link.
+- `depends.section`: a heading whose tables only list links, for a roadmap that keeps its order of work in tables of its own. Each row there with an ID and a `columns.depends` cell adds its IDs to the build with that ID read elsewhere; those tables are never groups or rows. `check` lists links for IDs that aren't rows.
+- `depends.match`: reads links the file already writes in its status text, without editing the file. In the `ids` group, only words containing a digit count as IDs, so `012 and 014` gives `012` and `014`. Prose is fragile; `check` suggests a column when the regex finds IDs that aren't rows.
+- `columns.summary`: a cell with a line or two about the build.
+
+**2. A plan file**, for a repo without a roadmap, or whose plan should be data: `docs/plan.jsonl`, one `Build` per line, committed on the default branch.
+
+```json5
+{ "v": 1, "id": "my-app", "plan": { "file": "docs/plan.jsonl" } }
+```
+
+```json
+{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"012"},"spec":{"title":"Checkout flow","lifecycle":"active","dependsOn":["011"]}}
+{"apiVersion":"chiefstew/v1","kind":"Build","metadata":{"name":"013"},"spec":{"title":"Saved cards","lifecycle":"next","dependsOn":["012"]}}
+```
+
+**3. A plan command**, when the plan lives where only a program can read it: `"plan": { "command": ["./scripts/plan.sh"] }`, printing a `BuildList`. It must be read-only and stay off the network, like a status command.
+
+With `plan` set, it's the source of builds even if there's a `roadmap` too. Check it:
+
+```sh
+chiefstew check    # the Plan section: every build and its links; lines not read; unknown IDs; cycles
+chiefstew plan     # every build with its computed status and conditions (contract § 4d)
+chiefstew ready    # only the builds that can start now
+```
+
+`check` lists every line it couldn't read and why, IDs in `dependsOn` that aren't builds, links to other repos (not followed yet), and cycles; any of the first three, or a cycle, fails it.
+
 ## Safety
 
-The engine only reads files inside the repo and its worktrees (256 KB at most each) and runs a fixed set of read-only git commands (`worktree list`, `for-each-ref`, `log`, `show`, `cat-file`, `ls-tree`, `rev-parse`, `symbolic-ref`, `config`, `remote`, `merge-base`, `merge-tree`, `diff`, `rev-list`) with `GIT_OPTIONAL_LOCKS=0`. Nothing from the repo is executed.
+The engine only reads files inside the repo and its worktrees (256 KB at most each) and runs a fixed set of read-only git commands (`worktree list`, `for-each-ref`, `log`, `show`, `cat-file`, `ls-tree`, `rev-parse`, `symbolic-ref`, `config`, `remote`, `merge-base`, `merge-tree`, `diff`, `rev-list`) with `GIT_OPTIONAL_LOCKS=0`. Nothing from the repo is executed, with one exception the repo opts into: a `plan.command`, which `chiefstew check`, `plan` and `ready` run the way status commands run (contract § 6).

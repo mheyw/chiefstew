@@ -117,6 +117,70 @@ public enum SetupPrompt {
             """
     }
 
+    /// `chiefstew prompt plan`: describe the repo's plan as `Build` objects with links, so
+    /// `chiefstew ready` can say what can start now. Done when `check`'s Plan section is clean.
+    public static func plan(repo: String, config: RepoConfig, contract: String?, workflowDoc: String?, cli: String) -> String {
+        let name = URL(fileURLWithPath: repo).lastPathComponent
+        let cs = quoted(cli)
+        var now: String
+        if config.source == .none && config.roadmap == nil {
+            now = "It has no `.chiefstew.json` yet. Create one with only `\"v\": 1` and the plan."
+        } else if config.plan != nil {
+            now = "Its `.chiefstew.json` already has a `plan`. Improve it."
+        } else if config.roadmap != nil {
+            now = "Its `.chiefstew.json` has a markdown `roadmap`, so its rows are already builds. They need links (step 2, option a)."
+        } else {
+            now = "Its `.chiefstew.json` has no `plan` or `roadmap` yet."
+        }
+        if let p = config.planProblem { now += " Its plan has a problem: \(p)" }
+        if let p = config.roadmapProblem { now += " Its roadmap has a problem: \(p)" }
+        return """
+            Describe this repo's (\(name)) plan for Chief Stew, with what each build waits for.
+
+            Chief Stew is a macOS menu-bar app that shows what's in flight in a repo. A plan lists the repo's builds (done, in progress, next and still to come) and, for each, the builds it depends on. From that, `\(cs) ready` lists what can start now, for people and for agents. It's data: Chief Stew runs nothing in the repo except, if you choose one, a read-only plan command. Don't change anything else in `.chiefstew.json`.
+
+            Current state: \(now)
+
+            Steps:
+
+            1. **Find what the repo already has:** a roadmap or backlog file, an issue list, notes, the build folders or branches. Pick the source the team keeps current.
+
+            2. **Describe it, lightest first:**
+               a. **The repo has a markdown roadmap with tables** (or you describe one in `"roadmap"`, as in "Roadmap" in the format below): add a depends column to its tables (IDs such as `012, 014`) and name it in `roadmap.columns.depends`. If the file already states links in its status text ("waits for 012"), `roadmap.depends.match` reads them without editing the file, but a column is sturdier. Optionally name a summary column in `roadmap.columns.summary`.
+               b. **No roadmap file:** write `docs/plan.jsonl`, one `Build` per line, in the order the work is meant to go (§ 4d below), and add `"plan": { "file": "docs/plan.jsonl" }`. It's read from the default branch in git, so it counts once committed there.
+               c. **The plan lives somewhere only a program can read** (an issue tracker's local export, say): a `"plan": { "command": [...] }` printing a `BuildList`. It must be read-only and must not use the network.
+               Use the build IDs the repo already uses (the ones status reports as `num`).
+
+            3. **Propose the links; don't invent them.** Only add a dependency the source states or the owner confirms. If you can, show the owner the proposed links and ask before writing them. If you can't ask (a non-interactive run), add only links the source states and list the rest in your summary as suggestions.
+
+            4. **Check it:** run `\(cs) check` in the repo and read its Plan section. Every line should be read; fix anything listed under "Not read", unknown IDs, and cycles. Then run `\(cs) ready` and compare its list with what the owner would pick up next.
+
+            5. Leave everything uncommitted. Tell the owner what you described, the links you added and why, and show the final `check` and `ready` output.
+
+            ---
+
+            # The format
+
+            \(workflowDoc ?? "See docs/workflow.md in the Chief Stew repo.")
+
+            ---
+
+            # The plan objects (contract § 4d)
+
+            \(contract.flatMap { section($0, "### 4d") } ?? "See § 4d of docs/event-contract.md in the Chief Stew repo.")
+            """
+    }
+
+    /// One `###` section of a markdown document, from its heading up to the next heading of the
+    /// same or a higher level.
+    static func section(_ doc: String, _ heading: String) -> String? {
+        let lines = doc.components(separatedBy: "\n")
+        guard let start = lines.firstIndex(where: { $0.hasPrefix(heading) }) else { return nil }
+        var end = start + 1
+        while end < lines.count, !(lines[end].hasPrefix("## ") || lines[end].hasPrefix("### ")) { end += 1 }
+        return lines[start..<end].joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
     static func quoted(_ cli: String) -> String {
         let safe = cli.allSatisfy { $0.isLetter || $0.isNumber || "/._-".contains($0) }
         return safe ? cli : "'" + cli.replacingOccurrences(of: "'", with: "'\\''") + "'"

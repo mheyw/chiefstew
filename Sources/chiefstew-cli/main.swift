@@ -27,9 +27,18 @@
 //       Prints the repo's roadmap as Chief Stew read it, as JSON. For diagnosis only: the shape
 //       isn't part of the contract.
 //
-//   chiefstew prompt [roadmap] [--repo path]
+//   chiefstew plan [--repo path] [--workflow file]
+//       Prints the repo's plan joined with status as a chiefstew/v1 BuildList (contract § 4d):
+//       every build with its computed status, unlocks and conditions.
+//
+//   chiefstew ready [--repo path | --all] [--workflow file]
+//       Prints a BuildList of the builds whose Ready condition is True, in plan order. `--all`
+//       covers every repo registered in Chief Stew.
+//
+//   chiefstew prompt [roadmap|plan] [--repo path]
 //       Prints the setup prompt, for any coding agent: chiefstew prompt | claude -p
 //       `roadmap`: only the roadmap, for a repo that's already set up.
+//       `plan`: the plan with its links (contract § 4d).
 //
 //   chiefstew version
 
@@ -48,7 +57,9 @@ func usage() -> Never {
                    chiefstew check  [--repo path] [--workflow file]   explain the repo's workflow description
                    chiefstew init   [--repo path] [--force]   write a starter .chiefstew.json
                    chiefstew roadmap [--repo path] [--workflow file]  the roadmap as read, as JSON
-                   chiefstew prompt [roadmap] [--repo path]   print the setup prompt for a coding agent
+                   chiefstew plan   [--repo path] [--workflow file]   the plan with computed status (BuildList)
+                   chiefstew ready  [--repo path | --all] [--workflow file]  builds that can start now (BuildList)
+                   chiefstew prompt [roadmap|plan] [--repo path]   print the setup prompt for a coding agent
                    chiefstew emit <kind> [--build nnn] [--gate name] [--phase n] [--slug s]
                                   [--lane l] [--message text] [--session id] [--agent a] [--repo path]
                    chiefstew hook notify|stop|prompt|active|end     (for Claude Code hooks)
@@ -261,7 +272,7 @@ func workflowArg(_ rest: [String]) -> String? {
 
 func check(_ rest: [String]) -> Never {
     let repo = repoArg(rest)
-    let r = WorkflowCheck.run(repo: repo, file: workflowArg(rest))
+    let r = WorkflowCheck.run(repo: repo, file: workflowArg(rest), client: loginClient())
     print(r.text)
     // From Chief Stew's journal: does this repo also send agent events of its own?
     var state = EventState()
@@ -295,6 +306,10 @@ func prompt(_ rest: [String]) -> Never {
     // Called by name from PATH: say `chiefstew`; otherwise the full path of this copy.
     let argv0 = CommandLine.arguments[0]
     let cli = argv0.contains("/") ? selfURL().path : argv0
+    if rest.first == "plan" {
+        print(SetupPrompt.plan(repo: repo, config: config, contract: bundled("event-contract.md"), workflowDoc: bundled("workflow.md"), cli: cli))
+        exit(0)
+    }
     if rest.first == "roadmap" {
         print(SetupPrompt.roadmap(repo: repo, config: config, workflowDoc: bundled("workflow.md"), cli: cli))
         exit(0)
@@ -328,8 +343,110 @@ func roadmap(_ rest: [String]) -> Never {
     }
 }
 
+/// A status client with the owner's login PATH (as the app uses), else this process's.
+func loginClient() -> StatusClient {
+    let sem = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var client = StatusClient(node: nil, environment: ProcessInfo.processInfo.environment)
+    Task {
+        if let login = try? await LoginEnvironment.resolve() { client = StatusClient(login: login) }
+        sem.signal()
+    }
+    sem.wait()
+    return client
+}
+
+/// One repo's plan joined with its status and agents: what `plan` and `ready` print.
+/// Problems go in `errors`; a graph is still returned when only status failed. No graph and no
+/// errors: the repo has no plan or roadmap.
+func buildGraph(repo: String, file: String?, client: StatusClient) -> (graph: BuildGraph?, errors: [String]) {
+    let config: RepoConfig
+    switch RepoConfig.load(repo: repo, file: file) {
+    case .failure(let e): return (nil, [e.description])
+    case .success(let c): config = c
+    }
+    guard let read = PlanReader.read(repo: repo, config: config, client: client) else { return (nil, []) }
+    let plan: Plan
+    switch read {
+    case .failure(let p): return (nil, [p.message + (p.hint.map { "\n\($0)" } ?? "")])
+    case .success(let p): plan = p
+    }
+    // Status, as `chiefstew status` reads it.
+    var snapshot = RepoSnapshot(path: repo)
+    var errors: [String] = []
+    let sem = DispatchSemaphore(value: 0)
+    nonisolated(unsafe) var out: Swift.Result<StatusReport?, StatusError> = .success(nil)
+    Task {
+        if let spec = config.workflow {
+            out = .success(await StatusClient.runEngine(repo: repo, spec: spec))
+        } else if config.status != nil {
+            out = await client.status(repo: repo)
+        }
+        sem.signal()
+    }
+    sem.wait()
+    switch out {
+    case .success(let report): snapshot.status = report
+    case .failure(let e):
+        snapshot.statusError = RepoError(message: e.description, since: Date())
+        errors.append("status couldn't be read, so nothing can be called ready: \(e.description)")
+    }
+    // Agent counts, from Chief Stew's journal, when Chief Stew is installed.
+    var board: Board?
+    if hasInbox() {
+        var state = EventState()
+        for e in EventJournal(paths: paths).replay() { _ = state.apply(e) }
+        board = Board.make(repos: [snapshot], agents: state.agents.current(now: Date()), now: Date())
+    }
+    let graph = BuildGraph.make(plan: plan, repoID: config.repoID(repo: repo), snapshot: snapshot, board: board)
+    return (graph, errors)
+}
+
+func planCommand(_ rest: [String], readyOnly: Bool) -> Never {
+    var repos: [String]
+    if rest.contains("--all") {
+        guard readyOnly else { usage() }
+        // The app's own defaults domain: its bundle ID, read from the enclosing app.
+        let app = selfURL().deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+        let id = Bundle(url: app)?.bundleIdentifier ?? RegisteredRepos.defaultBundleID
+        repos = RegisteredRepos.load(environment: ProcessInfo.processInfo.environment, defaults: UserDefaults(suiteName: id))
+        if repos.isEmpty {
+            FileHandle.standardError.write(Data("No repos registered in Chief Stew (\(id)).\n".utf8))
+            exit(1)
+        }
+    } else {
+        repos = [repoArg(rest)]
+    }
+    let client = loginClient()
+    var items: [Build] = []
+    var failed = false
+    var read = false
+    for repo in repos {
+        let (graph, errors) = buildGraph(repo: repo, file: workflowArg(rest), client: client)
+        for e in errors {
+            let prefix = repos.count > 1 ? "\(URL(fileURLWithPath: repo).lastPathComponent): " : ""
+            FileHandle.standardError.write(Data("\(prefix)\(e)\n".utf8))
+            failed = true
+        }
+        guard let graph else {
+            // With --all, a repo without a plan simply has nothing to offer.
+            if errors.isEmpty && repos.count == 1 && !rest.contains("--all") {
+                FileHandle.standardError.write(Data("No plan or roadmap in .chiefstew.json. Try: chiefstew prompt plan\n".utf8))
+                exit(1)
+            }
+            continue
+        }
+        read = true
+        items += readyOnly ? graph.ready : graph.builds
+    }
+    if !read && !rest.contains("--all") { exit(1) }
+    print(BuildList(items: items, generatedAt: Date()).json())
+    exit(failed ? 1 : 0)
+}
+
 switch args.first {
 case "status": status(Array(args.dropFirst()))
+case "plan": planCommand(Array(args.dropFirst()), readyOnly: false)
+case "ready": planCommand(Array(args.dropFirst()), readyOnly: true)
 case "check": check(Array(args.dropFirst()))
 case "init": initRepo(Array(args.dropFirst()))
 case "prompt": prompt(Array(args.dropFirst()))

@@ -103,6 +103,8 @@ public struct BuildCard: Sendable, Equatable, Identifiable {
     public var budget: Budget?
     /// This clone's git user wrote some of it; nil when that can't be told (counts as yours).
     public var mine: Bool?
+    /// Agent sessions matched to this build (contract § 3.3), working or not.
+    public var agentCount: Int = 0
 
     /// Elapsed against the budget, for a build that has one, has started, and is neither parked
     /// nor closed (a closed build's clock has stopped, and Chief Stew doesn't know when).
@@ -570,7 +572,7 @@ extension Board {
             onlyOnOrigin: row.onlyOnOrigin == true, fetchedAt: repo.status?.fetchedAt,
             workingSessions: (ownBusy + sharedBusy).sorted { $0.lastEventAt > $1.lastEventAt }.map(\.session),
             agentWorking: busy > 0 || !sharedBusy.isEmpty,
-            repoPath: repo.path, budget: row.budget, mine: row.mine)
+            repoPath: repo.path, budget: row.budget, mine: row.mine, agentCount: agents.count)
     }
 
     /// `folder · branch · reason`: the folder relative to the repo, or its own name when it sits

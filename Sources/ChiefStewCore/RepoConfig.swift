@@ -23,16 +23,29 @@ public struct RepoConfig: Sendable, Equatable {
     public var roadmap: RoadmapSpec?
     /// A broken `roadmap` is reported on its own: it never stops status.
     public var roadmapProblem: String?
+    /// The plan (contract § 4d): a plan file or command. It wins over `roadmap` as the source
+    /// of `Build` objects.
+    public var plan: PlanSpec?
+    /// A broken `plan` is reported on its own, like `roadmapProblem`.
+    public var planProblem: String?
+    /// The repo's stable `id` as written (a slug such as `my-app`); see `repoID(repo:)`.
+    public var id: String?
     /// Top-level keys Chief Stew doesn't know (a misspelt `roadmp`, say), for `chiefstew check`.
     public var unknownKeys: [String] = []
     /// Keys inside `workflow` and `roadmap` this copy doesn't know: ignored, and reported by
     /// `chiefstew check`. A description that uses a newer copy's keys still works here.
     public var warnings: [WorkflowSpec.Problem] {
-        (workflow?.warnings ?? []) + (roadmap?.warnings ?? [])
+        (workflow?.warnings ?? []) + (roadmap?.warnings ?? []) + planWarnings
+    }
+    var planWarnings: [WorkflowSpec.Problem] = []
+
+    /// The repo's stable ID (contract § 4a): `id`, else the repo folder's name.
+    public func repoID(repo: String) -> String {
+        id ?? URL(fileURLWithPath: repo).lastPathComponent
     }
 
     public static let fileName = ".chiefstew.json"
-    static let knownKeys: Set<String> = ["v", "name", "status", "sweep", "workflow", "roadmap"]
+    static let knownKeys: Set<String> = ["v", "name", "id", "status", "sweep", "workflow", "roadmap", "plan"]
 
     public init(name: String? = nil, status: [String]?, sweep: [String]?, source: Source) {
         self.name = name
@@ -84,6 +97,22 @@ public struct RepoConfig: Sendable, Equatable {
                 switch RoadmapSpec.parse(r) {
                 case .success(let spec): c.roadmap = spec
                 case .failure(let problems): c.roadmapProblem = problems.description
+                }
+            }
+            if let p = json["plan"] {
+                switch PlanSpec.parse(p) {
+                case .success(let r):
+                    c.plan = r.spec
+                    c.planWarnings = r.warnings
+                case .failure(let problems): c.planProblem = problems.description
+                }
+            }
+            // Like `plan`, a bad `id` never fails the load: older copies ignore the key.
+            if let id = json["id"] {
+                if let id = id as? String, RoadmapParser.matches(RoadmapParser.idPattern, id), !id.contains(":") {
+                    c.id = id
+                } else {
+                    c.planWarnings.append(.init(path: "id", message: "must be a slug such as \"my-app\" (letters, digits, . _ -); the folder's name is used instead"))
                 }
             }
             c.unknownKeys = json.keys.filter { !knownKeys.contains($0) }.sorted()
