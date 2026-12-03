@@ -1,6 +1,6 @@
 # Plan: integration as files the repo writes
 
-Status: **proposed, not started.** Agreed in direction with the owner (2026-12-02); the steps below are for review before any building.
+Status: **steps written, for review; not started.** Agreed in direction with the owner (2026-12-02). The open questions were decided the same day (below); the build steps for the first release are under "v0.2.27: the first release".
 
 ## Why
 
@@ -49,8 +49,51 @@ Rungs 2 to 5 can come in any order once 1 is there; the table is the usual order
 - Any write from Chief Stew into a repo, including "helpful" claim commits.
 - A network service or shared state between machines: each Mac reads its own clone.
 
-## Open, decide with the owner
+## Decided (owner, 2026-12-02)
 
-- Should the ladder be numbered for people ("rung 3 of 6"), or only name the next step?
-- Does each rung's prompt also add the repo-side hook that keeps the file current (rung 6), or is that a separate prompt?
-- WIP limit: per repo, per person, or per stage?
+- **Name the next step; don't number the rungs.** Repos don't climb in order (one had ranks and tooling-written claims but no definition of ready), so "rung 3 of 6" would mislead. `check` says what the repo has and the one thing to add next.
+- **Each prompt adds the hook that keeps its file current, in the same prompt.** In every go/no-go run, what drifted was what people kept by hand (status cells, links to rows never written, undated or forgotten claims); what the repo's tooling wrote stayed true. So rung 6 stops being a rung: every step is either kept by the repo's tooling or kept by hand, and the prompt says which.
+- **WIP limit: later, and only if real use asks** (recommended; the owner hasn't decided yet). A limit doesn't shorten `ready` (below it, every ready build is still listed, by rank); it stops one person starting too much. If it's wanted: per person first (`ready` is already per person), then per lane, since a lane worked one at a time is what chains of orders stood in for.
+
+## v0.2.27: the first release
+
+### 1. The next step, in `check` and the wizard
+
+The steps, in the usual order. Each is worked out from `.chiefstew.json` and what was read; nothing is stored.
+
+| Step | The repo has it when | Unlocks | Added by |
+|---|---|---|---|
+| Workflow | `workflow` (or a `status` command) | builds in flight, phases, gates, tasks | `chiefstew prompt` |
+| Plan | `roadmap` or `plan`, read without a problem | the Roadmap tab | `chiefstew prompt roadmap` |
+| Links | any `dependsOn`, `after` or hold | `chiefstew ready`: what can start | `chiefstew prompt plan` |
+| Ranks | any build ranked, and `ready.requires` includes `rank` | `ready` in priority order, untriaged builds kept out | `chiefstew prompt plan` |
+| Claims | a `claims` source, a claimed-by column or `spec.claimedBy`, or `workflow.claimCommit` | `ready` per person; claimed builds in the window | `chiefstew prompt claims` (new) |
+| Dated claims | every claim with no work on it has a date | stale claims in `check` | `chiefstew prompt claims` |
+
+The first step a repo lacks is its next, in that order; "Agents" needs nothing and isn't listed. A step that can't apply is skipped (no plan, so no links). The line goes first in `check`, after the repo's name, and last in the wizard's live result:
+
+```
+my-app · workflow from .chiefstew.json
+Has: workflow, plan, links. Next: ranks, so `chiefstew ready` lists by priority and keeps untriaged builds out. Run: chiefstew prompt plan
+```
+
+With every step: `Has: workflow, plan, links, ranks, claims, dated claims. Nothing to add.` When a problem stops a step being read (a roadmap that fails), fixing it is the next step and the line says so.
+
+Tests: each step present and missing, the order, skipping, a problem, and the wizard's line.
+
+### 2. `chiefstew prompt claims`, and "keep it current" in every prompt
+
+- **`chiefstew prompt claims`** (new): has an agent add claims the lightest way that fits: a claimed-by column (and a claimed-on column) in the roadmap, a claims file (`docs/claims.jsonl`), or `workflow.claimCommit` if the repo already commits a claim before branching. It says that who created a build isn't who has it (an ID allocator isn't a claims source).
+- **`chiefstew prompt plan`** grows to cover ranks and `ready.requires`: rank builds (equal when interchangeable), keep priority out of `after`, and add `rank` to the definition of ready.
+- **Every prompt (`prompt`, `roadmap`, `plan`, `claims`) ends with the same step, "Keep it current":** find the repo's own tooling (scripts, a harness, hooks, CI, agent instructions); for each file the prompt added or changed, add the write at the moment it happens (a build is claimed: write the claim; triaged: write its rank; a phase starts: write the state line), in the repo's tooling, never in Chief Stew. If the repo has no tooling, add one line to the agent instructions and tell the owner that file is kept by hand. Leave everything uncommitted.
+
+Tests: each prompt has the keep-current step and names its files; `prompt claims` for a repo with and without a roadmap.
+
+### 3. "Files a repo writes", one section in `workflow.md`
+
+Every file and git fact Chief Stew reads, on one page: what it is, its format (linking the contract section), when the repo's tooling writes it, and which step it belongs to: `.chiefstew.json`; each build's state file (and its phases, gates and tasks); the branch (its name, and a claim commit); the roadmap or `plan.jsonl`; the claims file. It's bundled into every prompt, so an agent adding a hook knows exactly what to write.
+
+### Not in this release
+
+- A WIP limit (above).
+- Telling whether a file is kept by tooling or by hand: `check` can't know, and guessing would be noise. The prompts ask instead.
