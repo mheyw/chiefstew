@@ -772,7 +772,7 @@ final class AppModel {
         }
         guard let spec = config.roadmap else { return (false, nil, nil) }
         if var same = previous, let source = RoadmapReader.source(repo: repo, spec: spec),
-            source.blob == same.blob, source.ref == same.ref, same.file == spec.file
+            RoadmapReader.unchanged(same, source, spec)
         {
             if same.fromOrigin { same.fetchedAt = RoadmapReader.fetchedAt(repo: repo) }
             return (true, same, nil)

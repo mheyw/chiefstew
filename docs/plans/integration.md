@@ -1,6 +1,6 @@
 # Plan: integration as files the repo writes
 
-Status: **steps written, for review; not started.** Agreed in direction with the owner (2026-12-02). The open questions were decided the same day (below); the build steps for the first release are under "v0.2.28: the first release".
+Status: **steps written, for review; not started.** Agreed in direction with the owner (2026-12-02). The open questions were decided the same day (below); the build steps for the first release are under "v0.2.29: the first release".
 
 ## Why
 
@@ -55,7 +55,7 @@ Rungs 2 to 5 can come in any order once 1 is there; the table is the usual order
 - **Each prompt adds the hook that keeps its file current, in the same prompt.** In every go/no-go run, what drifted was what people kept by hand (status cells, links to rows never written, undated or forgotten claims); what the repo's tooling wrote stayed true. So rung 6 stops being a rung: every step is either kept by the repo's tooling or kept by hand, and the prompt says which.
 - **WIP limit: later, and only if real use asks** (recommended; the owner hasn't decided yet). A limit doesn't shorten `ready` (below it, every ready build is still listed, by rank); it stops one person starting too much. If it's wanted: per person first (`ready` is already per person), then per lane, since a lane worked one at a time is what chains of orders stood in for.
 
-## v0.2.28: the first release
+## v0.2.29: the first release
 
 ### 1. The next step, in `check` and the wizard
 

@@ -81,7 +81,7 @@ extension WorkflowCheck {
         if links > 0 || orders > 0 || held > 0 || !isRoadmap {
             lines.append("")
             for b in builds {
-                var line = "  \(unit) \(plan.lines[b.id].map(String.init) ?? "?")  \(b.id) \(b.spec.title) · \(b.spec.lifecycle.rawValue)"
+                var line = "  \(unit) \(plan.lines[b.id].map(String.init) ?? "?")\(plan.files[b.id].map { " of \($0)" } ?? "")  \(b.id) \(b.spec.title) · \(b.spec.lifecycle.rawValue)"
                 if let deps = b.spec.dependsOn { line += "  ← \(deps.joined(separator: ", "))" }
                 if let after = b.spec.after { line += "  after \(after.joined(separator: ", "))" }
                 if let hold = b.spec.hold { line += "  held: \(hold)" }
@@ -96,11 +96,11 @@ extension WorkflowCheck {
             for i in items.prefix(30) { lines.append("    · \(i)") }
             if items.count > 30 { lines.append("    · …and \(items.count - 30) more") }
         }
-        func at(_ id: String) -> String { plan.lines[id].map { " (\(unit) \($0))" } ?? "" }
+        func at(_ id: String) -> String { plan.lines[id].map { " (\(unit) \($0)\(plan.files[id].map { " of \($0)" } ?? ""))" } ?? "" }
         list("Not read", plan.skipped.map { "\(unit) \($0.line): \($0.message)" })
         list("Read, with a warning", plan.warnings.map { "\(unit) \($0.line): \($0.message)" })
         if !isRoadmap {
-            list("Duplicates (the first wins)", plan.duplicates.map { "\($0.num) on line \($0.line), first on line \($0.firstLine)" })
+            list("Duplicates (the first wins)", plan.duplicates.map { "\($0.num) on \(Roadmap.at($0.line, $0.file)), first on \(Roadmap.at($0.firstLine, $0.firstFile))" })
         }
         let unknownTitle = c.status != nil
             ? "Unknown IDs in dependsOn (not in the plan; status isn't read by check, so a live build would resolve in chiefstew ready)"
@@ -128,7 +128,7 @@ extension WorkflowCheck {
             if !orphans.isEmpty { ok = false }
         }
         if isRoadmap, let r = plan.roadmap {
-            list("Rows without an ID (not builds)", r.rows.filter { $0.num == nil }.map { "line \($0.line) \($0.name.isEmpty ? "(no name)" : $0.name)" })
+            list("Rows without an ID (not builds)", r.rows.filter { $0.num == nil }.map { "\(Roadmap.at($0.line, $0.file)) \($0.name.isEmpty ? "(no name)" : $0.name)" })
             if c.roadmap?.dependsMatch != nil {
                 let prose = graph.unknown.filter { $0.kind == .dependsOn && plan.fromProse[$0.from]?.contains($0.to) == true }
                 if !prose.isEmpty {

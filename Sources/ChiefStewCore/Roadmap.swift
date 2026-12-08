@@ -49,6 +49,9 @@ public struct RoadmapSpec: Sendable, Equatable {
 
     public var file: String
     public var section: String?
+    /// Files of finished builds moved out of `file`, read the same way (not `section`), so the
+    /// roadmap stays small and links to them still resolve. A `*` in a file name matches several.
+    public var archive: [String] = []
     /// A regex on heading text: a table belongs to the closest heading above it that matches.
     public var groupMatch: String?
     /// `group.backlog`: a regex on a group's heading text. Its planned rows are backlog: a
@@ -98,11 +101,24 @@ public struct RoadmapSpec: Sendable, Equatable {
             }
             return pattern
         }
-        unknown(o, ["file", "section", "group", "columns", "status", "depends"], "roadmap")
+        unknown(o, ["file", "section", "archive", "group", "columns", "status", "depends"], "roadmap")
 
         let file = o["file"] as? String ?? ""
         if file.isEmpty || file.hasPrefix("/") || file.contains("..") {
             fail("roadmap.file", "a path relative to the repo root is required")
+        }
+        var archive: [String] = []
+        if let a = o["archive"] {
+            let list = (a as? [Any]) ?? [a]
+            for item in list {
+                guard let path = item as? String, !path.isEmpty, !path.hasPrefix("/"), !path.contains(".."),
+                    !(path as NSString).deletingLastPathComponent.contains("*")
+                else {
+                    fail("roadmap.archive", "must be a path relative to the repo root, or a list of them; a * may only be in the file name (e.g. \"docs/roadmap-archive/*.md\")")
+                    break
+                }
+                archive.append(path)
+            }
         }
 
         var columns = Columns(num: "")
@@ -147,6 +163,7 @@ public struct RoadmapSpec: Sendable, Equatable {
         }
 
         var spec = RoadmapSpec(file: file, columns: columns)
+        spec.archive = archive
         if let s = o["section"] {
             if let s = s as? String { spec.section = s } else { fail("roadmap.section", "must be a heading's text") }
         }
@@ -215,6 +232,8 @@ public struct Roadmap: Sendable, Equatable {
         public var date: Date?
         /// 1-based line in the file.
         public var line: Int
+        /// The archive file it's in (`RoadmapSpec.archive`); nil for the roadmap file itself.
+        public var file: String?
         /// IDs from `columns.depends`.
         public var depends: [String] = []
         /// IDs `depends.match` found in the status text.
@@ -245,18 +264,43 @@ public struct Roadmap: Sendable, Equatable {
         public var name: String
         public var line: Int
         public var rows: [Row]
+        /// The archive file it's from, if it's only in one.
+        public var file: String?
     }
 
     /// A table that wasn't read, and why.
     public struct Skipped: Sendable, Equatable {
         public var line: Int
         public var reason: String
+        public var file: String?
     }
 
     public struct Duplicate: Sendable, Equatable {
         public var num: String
         public var line: Int
         public var firstLine: Int
+        public var file: String?
+        public var firstFile: String?
+
+        public init(num: String, line: Int, firstLine: Int, file: String? = nil, firstFile: String? = nil) {
+            self.num = num
+            self.line = line
+            self.firstLine = firstLine
+            self.file = file
+            self.firstFile = firstFile
+        }
+    }
+
+    /// An archive file that was read (`RoadmapSpec.archive`).
+    public struct Archive: Sendable, Equatable {
+        public var file: String
+        public var blob: String
+        public var bytes: Int
+    }
+
+    /// Where a line is, for `check`: "line 12", or "line 12 of <archive file>".
+    public static func at(_ line: Int, _ file: String?) -> String {
+        "line \(line)" + (file.map { " of \($0)" } ?? "")
     }
 
     public var groups: [Group] = []
@@ -292,6 +336,8 @@ public struct Roadmap: Sendable, Equatable {
     /// The ref is origin's: the roadmap is as fresh as this clone's last fetch.
     public var fromOrigin = false
     public var fetchedAt: Date?
+    /// The archive files read with it, in order.
+    public var archives: [Archive] = []
 
     public var rows: [Row] { groups.flatMap(\.rows) }
 
@@ -310,12 +356,13 @@ public struct RoadmapProblem: Error, Sendable, Equatable, CustomStringConvertibl
 public enum RoadmapParser {
     static let idPattern = try! NSRegularExpression(pattern: "^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
-    /// Reads a roadmap from markdown text, as `spec` describes it.
-    public static func parse(_ text: String, _ spec: RoadmapSpec) -> Roadmap {
+    /// Reads a roadmap from markdown text, as `spec` describes it. An `archive` file is read
+    /// whole (`section` is the roadmap file's), and may have no links section.
+    public static func parse(_ text: String, _ spec: RoadmapSpec, archive: Bool = false) -> Roadmap {
         var roadmap = Roadmap()
         let lines = text.components(separatedBy: "\n")
         var range = 0..<lines.count
-        if let section = spec.section {
+        if !archive, let section = spec.section {
             guard let r = sectionRange(lines, section) else {
                 roadmap.skipped.append(.init(line: 1, reason: "no \"\(section)\" section"))
                 return roadmap
@@ -327,7 +374,7 @@ public enum RoadmapParser {
         let dependsRe = spec.dependsMatch.flatMap { try? NSRegularExpression(pattern: $0) }
         let linkRange = spec.dependsSection.flatMap { sectionRange(lines, $0) }
         if let linkRange { readLinks(lines, linkRange, spec, into: &roadmap) }
-        if spec.dependsSection != nil && linkRange == nil {
+        if !archive && spec.dependsSection != nil && linkRange == nil {
             roadmap.skipped.append(.init(line: 1, reason: "no \"\(spec.dependsSection!)\" section for roadmap.depends.section"))
         }
         let statusRes = RowStatus.ruled.compactMap { s in
@@ -466,7 +513,13 @@ public enum RoadmapParser {
                 roadmap.groups.append(.init(name: group.name, line: group.line, rows: rows))
             }
         }
-        // Depends and after cells, now that every ID in the file is known.
+        resolveLinks(&roadmap)
+        return roadmap
+    }
+
+    /// Depends and after cells, and the links tables, once every ID is known: a word with no
+    /// digit is an ID only if it's a build's.
+    static func resolveLinks(_ roadmap: inout Roadmap) {
         let known = Set(roadmap.rows.compactMap(\.num))
         for g in roadmap.groups.indices {
             for r in roadmap.groups[g].rows.indices {
@@ -484,7 +537,54 @@ public enum RoadmapParser {
         }
         roadmap.links = resolve(roadmap.linkTexts)
         roadmap.afterLinks = resolve(roadmap.afterLinkTexts)
-        return roadmap
+    }
+
+    /// The roadmap file with its archive files, each parsed on its own: one roadmap, as if the
+    /// archived rows had never moved. A group in both gets the archived rows first (they're
+    /// older); a group only in an archive comes after the roadmap's. An ID in both keeps the
+    /// roadmap's row, and the archive's is a duplicate.
+    static func merge(_ main: Roadmap, archives: [(file: String, roadmap: Roadmap)]) -> Roadmap {
+        var out = main
+        var first: [String: (line: Int, file: String?)] = [:]
+        for r in main.rows { if let n = r.num, first[n] == nil { first[n] = (r.line, nil) } }
+        var inserted: [Int: Int] = [:]  // group index → archived rows put at its front
+        for (file, part) in archives {
+            for var group in part.groups {
+                group.rows = group.rows.compactMap { row in
+                    var row = row
+                    row.file = file
+                    guard let n = row.num else { return row }
+                    if let f = first[n] {
+                        out.duplicates.append(.init(num: n, line: row.line, firstLine: f.line, file: file, firstFile: f.file))
+                        return nil
+                    }
+                    first[n] = (row.line, file)
+                    return row
+                }
+                if let i = out.groups.firstIndex(where: { $0.name == group.name }) {
+                    let at = inserted[i, default: 0]
+                    out.groups[i].rows.insert(contentsOf: group.rows, at: at)
+                    inserted[i] = at + group.rows.count
+                } else if !group.rows.isEmpty {
+                    group.file = file
+                    out.groups.append(group)
+                }
+            }
+            out.skipped += part.skipped.map { var s = $0; s.file = file; return s }
+            out.duplicates += part.duplicates.map { var d = $0; d.file = file; d.firstFile = file; return d }
+            out.unmatched += part.unmatched.map { var r = $0; r.file = file; return r }
+            for (k, v) in part.linkTexts { out.linkTexts[k, default: []] += v }
+            for (k, v) in part.afterLinkTexts { out.afterLinkTexts[k, default: []] += v }
+            // The roadmap's own word wins, then the first archive's.
+            out.holds.merge(part.holds) { a, _ in a }
+            out.claimedBy.merge(part.claimedBy) { a, _ in a }
+            out.claimedAt.merge(part.claimedAt) { a, _ in a }
+            out.ranks.merge(part.ranks) { a, _ in a }
+            out.linkLines.merge(part.linkLines) { a, _ in a }
+            out.linkRows += part.linkRows
+        }
+        resolveLinks(&out)
+        return out
     }
 
     /// The `depends.section` tables: each row with an ID and a depends or after cell adds its IDs
@@ -735,12 +835,14 @@ public enum RoadmapReader {
         }
     }
 
-    /// Where the roadmap would be read from, and the file's blob ID there (nil when it's
-    /// missing). Cheap: a caller re-reads only when the blob changes.
+    /// Where the roadmap would be read from, and the blob IDs there of its file (nil when it's
+    /// missing) and archive files. Cheap: a caller re-reads only when one changes.
     public struct Source: Sendable, Equatable {
         public var ref: String
         public var fromOrigin: Bool
         public var blob: String?
+        /// Archive file → blob ID.
+        public var archives: [String: String] = [:]
     }
 
     public static func source(repo: String, spec: RoadmapSpec) -> Source? {
@@ -748,7 +850,17 @@ public enum RoadmapReader {
         guard let (ref, fromOrigin) = ref(git) else { return nil }
         let blob = git.run(["rev-parse", "--verify", "--quiet", "\(ref):\(spec.file)"])?
             .trimmingCharacters(in: .whitespacesAndNewlines)
-        return Source(ref: ref, fromOrigin: fromOrigin, blob: blob.flatMap { $0.isEmpty ? nil : $0 })
+        var source = Source(ref: ref, fromOrigin: fromOrigin, blob: blob.flatMap { $0.isEmpty ? nil : $0 })
+        if case .success(let files) = archiveFiles(git, ref: ref, spec: spec) {
+            source.archives = Dictionary(files.map { ($0.file, $0.blob) }, uniquingKeysWith: { a, _ in a })
+        }
+        return source
+    }
+
+    /// `previous` is what `spec` would read now: no file it came from has changed.
+    public static func unchanged(_ previous: Roadmap, _ source: Source, _ spec: RoadmapSpec) -> Bool {
+        source.blob == previous.blob && source.ref == previous.ref && previous.file == spec.file
+            && source.archives == Dictionary(previous.archives.map { ($0.file, $0.blob) }, uniquingKeysWith: { a, _ in a })
     }
 
     /// When the clone last fetched: how fresh a roadmap read from origin is.
@@ -757,15 +869,17 @@ public enum RoadmapReader {
     /// The ref shown for a file read with `--worktree`.
     public static let worktreeRef = "the working tree"
 
-    /// The most a roadmap file may hold. More than other files (`WorkflowEngine.maxFile`): a
-    /// roadmap keeps every build, done ones too, so it only grows. Parsing it and building the
-    /// graph takes about a third of a second per MB, and the app does that off the main thread,
-    /// only when the file's blob changes.
+    /// The most a roadmap file may hold, and each archive file. More than other files
+    /// (`WorkflowEngine.maxFile`), as a roadmap keeps its done builds until they're archived.
+    /// Parsing one and building the graph takes about a third of a second per MB, off the main
+    /// thread, and only for a file whose blob changed (`parsed`). A safety limit, not a budget:
+    /// archiving keeps the roadmap file itself small.
     public static let maxFile = 1024 * 1024
 
-    /// What to do about a roadmap over `maxFile`. `section` doesn't help: the limit is on the
-    /// whole file, which is read before any section is taken.
-    static let tooBigHint = "Move finished builds to a file the roadmap config doesn't read, and remove every link to or from them in what's left (depends and order cells, links-table rows): a link to a build that isn't in the file reads as unknown, and blocks a build still to do."
+    /// What to do about a roadmap file over `maxFile`. `section` doesn't help: the limit is on
+    /// the whole file, which is read before any section is taken.
+    static let tooBigHint = "Move finished builds to an archive file and list it in roadmap.archive in .chiefstew.json (a * in a file name matches several, e.g. \"docs/roadmap-archive/*.md\"). Archive files are read too, so links to the builds you move keep working."
+    static let archiveTooBigHint = "Start another archive file: roadmap.archive takes a list of files, and a * in a file name matches several."
 
     static func tooBig(_ file: String, _ bytes: Int, limit: Int, hint: String) -> RoadmapProblem {
         .init(message: "\(file) is \(bytes / 1024) KB; the limit is \(limit / 1024) KB", hint: hint)
@@ -785,18 +899,106 @@ public enum RoadmapReader {
         return .success((String(decoding: data, as: UTF8.self), blob, data.count))
     }
 
-    public static func read(repo: String, spec: RoadmapSpec) -> Result<Roadmap, RoadmapProblem> {
-        if spec.fromWorktree {
-            return worktreeText(repo: repo, file: spec.file, limit: maxFile, hint: tooBigHint).map { t in
-                var roadmap = RoadmapParser.parse(t.text, spec)
-                roadmap.file = spec.file
-                roadmap.ref = worktreeRef
-                roadmap.blob = t.blob
-                roadmap.bytes = t.bytes
-                return roadmap
+    /// A `*` in an archive file name, as a regex on names.
+    static func namePattern(_ name: String) -> NSRegularExpression? {
+        try? NSRegularExpression(
+            pattern: "^" + NSRegularExpression.escapedPattern(for: name).replacingOccurrences(of: "\\*", with: ".*") + "$")
+    }
+
+    /// The archive files on `ref`, in the order `spec.archive` names them, a pattern's matches by
+    /// name. A file named outright must be there; a pattern may match nothing yet.
+    static func archiveFiles(_ git: GitReader, ref: String, spec: RoadmapSpec) -> Result<[Roadmap.Archive], RoadmapProblem> {
+        var out: [Roadmap.Archive] = []
+        var seen: Set<String> = [spec.file]
+        for path in spec.archive {
+            let dir = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            let pattern = name.contains("*") ? namePattern(name) : nil
+            // `ls-tree -l -z`: "<mode> <type> <blob> <size>\t<path>" for each file, NUL-separated.
+            let target = pattern == nil ? path : (dir.isEmpty ? "." : dir + "/")
+            var found: [Roadmap.Archive] = []
+            for entry in (git.run(["ls-tree", "-l", "-z", ref, "--", target]) ?? "").split(separator: "\u{0}") {
+                let parts = entry.split(separator: "\t", maxSplits: 1)
+                let meta = parts.first?.split(separator: " ", omittingEmptySubsequences: true) ?? []
+                guard parts.count == 2, meta.count == 4, meta[1] == "blob" else { continue }
+                let file = String(parts[1])
+                if let pattern, !RoadmapParser.matches(pattern, (file as NSString).lastPathComponent) { continue }
+                found.append(.init(file: file, blob: String(meta[2]), bytes: Int(meta[3]) ?? 0))
+            }
+            if pattern == nil && found.isEmpty {
+                return .failure(.init(
+                    message: "\(path) isn't on \(ref)",
+                    hint: "roadmap.archive names it, so it must be committed there. Check the path in .chiefstew.json."))
+            }
+            for a in found.sorted(by: { $0.file < $1.file }) where seen.insert(a.file).inserted { out.append(a) }
+        }
+        return .success(out)
+    }
+
+    /// The archive files in the working tree (`--worktree`), as `archiveFiles` finds them in git.
+    static func archiveFilesOnDisk(repo: String, spec: RoadmapSpec) -> Result<[String], RoadmapProblem> {
+        var out: [String] = []
+        var seen: Set<String> = [spec.file]
+        for path in spec.archive {
+            let dir = (path as NSString).deletingLastPathComponent
+            let name = (path as NSString).lastPathComponent
+            guard name.contains("*"), let pattern = namePattern(name) else {
+                guard FileManager.default.fileExists(atPath: (repo as NSString).appendingPathComponent(path)) else {
+                    return .failure(.init(message: "\(path) isn't in the working tree", hint: "roadmap.archive names it. Check the path in .chiefstew.json."))
+                }
+                if seen.insert(path).inserted { out.append(path) }
+                continue
+            }
+            let names = (try? FileManager.default.contentsOfDirectory(atPath: (repo as NSString).appendingPathComponent(dir))) ?? []
+            for n in names.sorted() where RoadmapParser.matches(pattern, n) {
+                let file = dir.isEmpty ? n : (dir as NSString).appendingPathComponent(n)
+                var isDir: ObjCBool = false
+                guard FileManager.default.fileExists(atPath: (repo as NSString).appendingPathComponent(file), isDirectory: &isDir),
+                    !isDir.boolValue, seen.insert(file).inserted
+                else { continue }
+                out.append(file)
             }
         }
-        let git = GitReader(repo: PathMatch.normalize(repo))
+        return .success(out)
+    }
+
+    /// Each file's parse, by repo and path, kept while its blob and the spec stay the same, so
+    /// archive files (which rarely change) aren't parsed again when the roadmap file changes.
+    final class Parsed: @unchecked Sendable {
+        private let lock = NSLock()
+        private var parts: [String: (blob: String, spec: RoadmapSpec, roadmap: Roadmap)] = [:]
+
+        func part(repo: String, file: String, blob: String, spec: RoadmapSpec, archive: Bool, text: () -> String?) -> Roadmap? {
+            let key = "\(repo)\u{0}\(archive ? "archive" : "file")\u{0}\(file)"
+            lock.lock()
+            if !blob.isEmpty, let p = parts[key], p.blob == blob, p.spec == spec {
+                lock.unlock()
+                return p.roadmap
+            }
+            lock.unlock()
+            guard let text = text() else { return nil }
+            let roadmap = RoadmapParser.parse(text, spec, archive: archive)
+            lock.lock()
+            parts[key] = (blob, spec, roadmap)
+            lock.unlock()
+            return roadmap
+        }
+
+        /// Forgets the repo's files that aren't read any more.
+        func keep(repo: String, files: [String]) {
+            let keys = Set(files.flatMap { ["\(repo)\u{0}file\u{0}\($0)", "\(repo)\u{0}archive\u{0}\($0)"] })
+            lock.lock()
+            parts = parts.filter { !$0.key.hasPrefix(repo + "\u{0}") || keys.contains($0.key) }
+            lock.unlock()
+        }
+    }
+
+    static let parsed = Parsed()
+
+    public static func read(repo: String, spec: RoadmapSpec) -> Result<Roadmap, RoadmapProblem> {
+        let repo = PathMatch.normalize(repo)
+        if spec.fromWorktree { return readWorktree(repo: repo, spec: spec) }
+        let git = GitReader(repo: repo)
         guard let (ref, fromOrigin) = ref(git) else {
             return .failure(.init(
                 message: "no default branch to read \(spec.file) from",
@@ -811,16 +1013,70 @@ public enum RoadmapReader {
         }
         let bytes = git.run(["cat-file", "-s", blob]).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         guard bytes <= maxFile else { return .failure(tooBig(spec.file, bytes, limit: maxFile, hint: tooBigHint)) }
-        guard let text = git.run(["cat-file", "blob", blob]) else {
+        let archives: [Roadmap.Archive]
+        switch archiveFiles(git, ref: ref, spec: spec) {
+        case .failure(let p): return .failure(p)
+        case .success(let a): archives = a
+        }
+        if let big = archives.first(where: { $0.bytes > maxFile }) {
+            return .failure(tooBig(big.file, big.bytes, limit: maxFile, hint: archiveTooBigHint))
+        }
+        guard let main = parsed.part(repo: repo, file: spec.file, blob: blob, spec: spec, archive: false, text: {
+            git.run(["cat-file", "blob", blob])
+        }) else {
             return .failure(.init(message: "couldn't read \(spec.file) from \(ref)", hint: nil))
         }
-        var roadmap = RoadmapParser.parse(text, spec)
+        var parts: [(file: String, roadmap: Roadmap)] = []
+        for a in archives {
+            guard let r = parsed.part(repo: repo, file: a.file, blob: a.blob, spec: spec, archive: true, text: {
+                git.run(["cat-file", "blob", a.blob])
+            }) else {
+                return .failure(.init(message: "couldn't read \(a.file) from \(ref)", hint: nil))
+            }
+            parts.append((a.file, r))
+        }
+        parsed.keep(repo: repo, files: [spec.file] + archives.map(\.file))
+        var roadmap = archives.isEmpty ? main : RoadmapParser.merge(main, archives: parts)
         roadmap.file = spec.file
         roadmap.ref = ref
         roadmap.blob = blob
         roadmap.bytes = bytes
+        roadmap.archives = archives
         roadmap.fromOrigin = fromOrigin
         if fromOrigin { roadmap.fetchedAt = git.fetchedAt() }
+        return .success(roadmap)
+    }
+
+    /// `--worktree`: the roadmap and archive files as they are on disk, to preview an edit.
+    static func readWorktree(repo: String, spec: RoadmapSpec) -> Result<Roadmap, RoadmapProblem> {
+        let main: (text: String, blob: String, bytes: Int)
+        switch worktreeText(repo: repo, file: spec.file, limit: maxFile, hint: tooBigHint) {
+        case .failure(let p): return .failure(p)
+        case .success(let t): main = t
+        }
+        let files: [String]
+        switch archiveFilesOnDisk(repo: repo, spec: spec) {
+        case .failure(let p): return .failure(p)
+        case .success(let f): files = f
+        }
+        var archives: [Roadmap.Archive] = []
+        var parts: [(file: String, roadmap: Roadmap)] = []
+        for file in files {
+            switch worktreeText(repo: repo, file: file, limit: maxFile, hint: archiveTooBigHint) {
+            case .failure(let p): return .failure(p)
+            case .success(let t):
+                archives.append(.init(file: file, blob: t.blob, bytes: t.bytes))
+                let r = parsed.part(repo: repo, file: file, blob: t.blob, spec: spec, archive: true, text: { t.text })
+                parts.append((file, r ?? RoadmapParser.parse(t.text, spec, archive: true)))
+            }
+        }
+        let parsedMain = RoadmapParser.parse(main.text, spec)
+        var roadmap = parts.isEmpty ? parsedMain : RoadmapParser.merge(parsedMain, archives: parts)
+        roadmap.file = spec.file
+        roadmap.ref = worktreeRef
+        roadmap.blob = main.blob
+        roadmap.bytes = main.bytes
+        roadmap.archives = archives
         return .success(roadmap)
     }
 }

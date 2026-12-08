@@ -77,14 +77,22 @@ public enum RoadmapJSON {
         func row(_ x: Roadmap.Row) -> [String: Any] {
             var d: [String: Any] = ["num": x.num ?? NSNull(), "name": x.name, "status": x.status.rawValue, "text": x.text, "line": x.line]
             if let t = x.date { d["date"] = iso.string(from: t) }
+            if let f = x.file { d["file"] = f }
+            return d
+        }
+        /// `file` only for an archive file's: absent means the roadmap file.
+        func at(_ d: [String: Any], _ file: String?, _ key: String = "file") -> [String: Any] {
+            var d = d
+            if let file { d[key] = file }
             return d
         }
         var out: [String: Any] = [
             "file": r.file, "ref": r.ref, "fromOrigin": r.fromOrigin, "bytes": r.bytes,
-            "groups": r.groups.map { ["name": $0.name, "line": $0.line, "rows": $0.rows.map(row)] as [String: Any] },
-            "skipped": r.skipped.map { ["line": $0.line, "reason": $0.reason] as [String: Any] },
-            "duplicates": r.duplicates.map { ["num": $0.num, "line": $0.line, "firstLine": $0.firstLine] as [String: Any] },
+            "groups": r.groups.map { at(["name": $0.name, "line": $0.line, "rows": $0.rows.map(row)], $0.file) },
+            "skipped": r.skipped.map { at(["line": $0.line, "reason": $0.reason], $0.file) },
+            "duplicates": r.duplicates.map { at(at(["num": $0.num, "line": $0.line, "firstLine": $0.firstLine], $0.file), $0.firstFile, "firstFile") },
         ]
+        if !r.archives.isEmpty { out["archives"] = r.archives.map { ["file": $0.file, "bytes": $0.bytes] as [String: Any] } }
         if let t = r.fetchedAt { out["fetchedAt"] = iso.string(from: t) }
         return out
     }

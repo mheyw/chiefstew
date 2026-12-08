@@ -950,10 +950,13 @@ private func ordered(_ id: String, _ lifecycle: Lifecycle = .planned, deps: [Str
     #expect(r.rows.map(\.num) == ["011"] && r.ref == RoadmapReader.worktreeRef)
 }
 
-/// The hint for a roadmap over its limit says to move finished builds out after removing every
-/// link to or from them. Following it leaves a roadmap `check` passes; moving them alone doesn't.
+/// The hint for a roadmap over its limit says to move finished builds to an archive file and
+/// list it in `roadmap.archive`. Following it leaves a roadmap `check` passes, links untouched;
+/// moving them without listing the archive doesn't.
 @Test func theTooBigHintIsAFixThatWorks() throws {
-    let config = ##"{ v: 1, roadmap: { file: "docs/roadmap.md", columns: { num: "#", name: "Build", status: "Status", depends: ["Needs", "Needs and notes"] }, status: { done: "^Done", planned: "^Planned" }, depends: { section: "Order of work" } } }"##
+    func config(_ archive: String) -> String {
+        ##"{ v: 1, roadmap: { file: "docs/roadmap.md", "## + archive + ##"columns: { num: "#", name: "Build", status: "Status", depends: ["Needs", "Needs and notes"] }, status: { done: "^Done", planned: "^Planned" }, depends: { section: "Order of work" } } }"##
+    }
     func roadmap(_ links: [String], _ rows: [String]) -> String {
         "# Roadmap\n\n## Order of work\n\n| # | Needs and notes |\n|---|---|\n" + links.map { $0 + "\n" }.joined()
             + "\n## Stage 1\n\n| # | Build | Status | Needs |\n|---|---|---|---|\n" + rows.map { $0 + "\n" }.joined()
@@ -963,20 +966,28 @@ private func ordered(_ id: String, _ lifecycle: Lifecycle = .planned, deps: [Str
     let repo = try tempDir().appendingPathComponent("my-app")
     try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
     try git(repo, "init", "-q", "-b", "main")
-    try write(repo, ".chiefstew.json", config)
+    try write(repo, ".chiefstew.json", config(""))
     try write(repo, "docs/roadmap.md", roadmap(links, rows))
     try commit(repo, "init")
     #expect(WorkflowCheck.run(repo: repo.path).ok)
 
     // Moving 012 out alone leaves links to it, and its own links-table row.
     try write(repo, "docs/roadmap.md", roadmap(links, [rows[0], rows[2]]))
+    try write(repo, "docs/roadmap-archive/2026-11.md", "# Archive\n\n## Stage 1\n\n| # | Build | Status | Needs |\n|---|---|---|---|\n\(rows[1])\n")
     try commit(repo, "move 012 only")
     #expect(!WorkflowCheck.run(repo: repo.path).ok)
 
-    // As the hint says: every link to or from 012 goes too.
-    try write(repo, "docs/roadmap.md", roadmap(["| 013 | 011 |"], [rows[0], "| 013 | Checkout | Planned | — |"]))
-    try commit(repo, "move 012 as the hint says")
+    // As the hint says: list the archive. Every link stays as it was.
+    #expect(RoadmapReader.tooBigHint.contains("roadmap.archive"))
+    try write(repo, ".chiefstew.json", config(##"archive: ["docs/roadmap-archive/*.md"], "##))
+    try commit(repo, "list the archive")
     let r = WorkflowCheck.run(repo: repo.path)
     #expect(r.ok, "\(r.text)")
-    #expect(RoadmapReader.tooBigHint.contains("every link to or from them"))
+    #expect(r.text.contains("and 1 archive file"))
+    let spec = try #require(try RepoConfig.load(repo: repo.path).get().roadmap)
+    let p = PlanParser.builds(from: try RoadmapReader.read(repo: repo.path, spec: spec).get())
+    #expect(p.builds.first { $0.id == "013" }?.spec.dependsOn == ["012", "011"])
+    #expect(p.files["012"] == "docs/roadmap-archive/2026-11.md" && p.files["013"] == nil)
+    let g = BuildGraph.make(plan: p, repoID: "my-app", snapshot: RepoSnapshot(path: repo.path))
+    #expect(g.unknown.isEmpty)
 }

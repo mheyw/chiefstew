@@ -98,7 +98,7 @@ public enum SetupPrompt {
 
             Steps:
 
-            1. **Find the plan.** Look for a markdown file listing builds or features with an ID and a status, usually in tables: a roadmap, backlog or build list. Pick the one the team keeps current. It must be committed on the default branch (Chief Stew reads it from git) and be under 256 KB; if the only candidate is bigger, use `section` to point at the part with the plan.
+            1. **Find the plan.** Look for a markdown file listing builds or features with an ID and a status, usually in tables: a roadmap, backlog or build list. Pick the one the team keeps current. It must be committed on the default branch (Chief Stew reads it from git) and be under 1 MB. If it's big, or keeps growing with finished builds, have them moved to archive files and list those in `archive` (a `*` in a file name matches several): they're read with it, so links to them keep working.
 
             2. **Describe it** in a top-level `"roadmap"`, as in "Roadmap" in the format below:
                - `columns`: the header text of the ID column, and of the name and status columns.

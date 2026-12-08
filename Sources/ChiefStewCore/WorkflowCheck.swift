@@ -143,6 +143,13 @@ public enum WorkflowCheck {
             from += roadmap.fetchedAt.map { " · as of the last fetch, \(Durations.ago(Date().timeIntervalSince($0)))" } ?? " · as of the last fetch"
         }
         lines.append("Roadmap · \(from)")
+        if !roadmap.archives.isEmpty {
+            let kb = max(1, roadmap.archives.map(\.bytes).reduce(0, +) / 1024)
+            let n = roadmap.archives.count
+            lines.append("  and \(n) archive file\(n == 1 ? "" : "s") · \(kb) KB: \(roadmap.archives.map(\.file).joined(separator: ", "))")
+        } else if !(c.roadmap?.archive.isEmpty ?? true) {
+            lines.append("  no archive files yet (roadmap.archive matches none)")
+        }
         let rows = roadmap.rows
         var counts: [RowStatus: Int] = [:]
         for r in rows { counts[r.status, default: 0] += 1 }
@@ -162,7 +169,7 @@ public enum WorkflowCheck {
                 let done = g.rows.filter { $0.status == .done }.count
                 let toDo = g.rows.filter { [.planned, .next, .active, .backlog].contains($0.status) }.count
                 let backlog = g.rows.filter { $0.status == .backlog }.count
-                lines.append("  line \(g.line)  \(g.name): \(g.rows.count) row\(g.rows.count == 1 ? "" : "s") (\(done) done, \(toDo) to do\(backlog == 0 ? "" : ", \(backlog) in the backlog"))")
+                lines.append("  \(Roadmap.at(g.line, g.file))  \(g.name): \(g.rows.count) row\(g.rows.count == 1 ? "" : "s") (\(done) done, \(toDo) to do\(backlog == 0 ? "" : ", \(backlog) in the backlog"))")
             }
         }
         func list(_ title: String, _ items: [String]) {
@@ -172,13 +179,13 @@ public enum WorkflowCheck {
             for i in items.prefix(30) { lines.append("    · \(i)") }
             if items.count > 30 { lines.append("    · …and \(items.count - 30) more") }
         }
-        list("Tables skipped", roadmap.skipped.map { "line \($0.line) \($0.reason)" })
+        list("Tables skipped", roadmap.skipped.map { "\(Roadmap.at($0.line, $0.file)) \($0.reason)" })
         list("Status text no rule matched (shown as planned; add a rule if it means something else)",
-            roadmap.unmatched.map { "line \($0.line) \($0.num ?? "–") \"\($0.text)\"" })
+            roadmap.unmatched.map { "\(Roadmap.at($0.line, $0.file)) \($0.num ?? "–") \"\($0.text)\"" })
         list("Rows without an ID (shown, never joined to status)",
-            rows.filter { $0.num == nil }.map { "line \($0.line) \($0.name.isEmpty ? "(no name)" : $0.name)" })
+            rows.filter { $0.num == nil }.map { "\(Roadmap.at($0.line, $0.file)) \($0.name.isEmpty ? "(no name)" : $0.name)" })
         list("Duplicates (the first row wins)",
-            roadmap.duplicates.map { "\($0.num) on line \($0.line), first on line \($0.firstLine)" })
+            roadmap.duplicates.map { "\($0.num) on \(Roadmap.at($0.line, $0.file)), first on \(Roadmap.at($0.firstLine, $0.firstFile))" })
         let summary = rows.isEmpty ? "roadmap ✗" : "roadmap \(rows.count) rows"
         return Result(ok: !rows.isEmpty, summary: summary, text: lines.joined(separator: "\n"))
     }

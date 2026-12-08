@@ -64,6 +64,8 @@ public struct Plan: Sendable, Equatable {
     public var builds: [Build] = []
     /// Where each build is, by ID: its line in the file or roadmap, or its item in the list.
     public var lines: [String: Int] = [:]
+    /// The roadmap archive file a build is in, by ID; absent for the roadmap file itself.
+    public var files: [String: String] = [:]
     /// Lines or items that weren't read, and why.
     public var skipped: [Note] = []
     /// Read, with something worth fixing (an unknown lifecycle, an unknown key).
@@ -155,6 +157,7 @@ public enum PlanParser {
                     claimedAt: row.claimedAt ?? roadmap.claimedAt[num])
                 spec.rank = row.rank ?? roadmap.ranks[num]
                 plan.lines[num] = row.line
+                if let f = row.file { plan.files[num] = f }
                 plan.builds.append(Build(num, spec, labels: row.labels.isEmpty ? nil : row.labels))
                 if !row.statusDepends.isEmpty { plan.fromProse[num] = row.statusDepends }
             }

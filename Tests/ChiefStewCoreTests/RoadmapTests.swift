@@ -354,3 +354,123 @@ private func roadmapRepo() throws -> URL {
     #expect(r.text.contains("Rows without an ID"))
     #expect(r.text.contains("011 on line 51, first on line 30"))
 }
+
+// MARK: - Archive files
+
+private let archiveSpec: RoadmapSpec = {
+    var s = try! RoadmapSpec.parse([
+        "file": "docs/roadmap.md", "archive": ["docs/archive/*.md", "docs/old.md"],
+        "group": ["match": "^Stage (?<name>\\d+)"],
+        "columns": ["num": "#", "name": "Build", "status": "Status", "depends": "Needs"],
+        "status": ["done": "^Done", "planned": "^Planned"],
+    ]).get()
+    s.section = "Plan"
+    return s
+}()
+
+private func table(_ rows: [String]) -> String {
+    "| # | Build | Status | Needs |\n|---|---|---|---|\n" + rows.map { $0 + "\n" }.joined()
+}
+
+@Test func archiveIsAFileOrAListAndAStarOnlyInTheName() throws {
+    let one = try RoadmapSpec.parse(["file": "r.md", "archive": "a.md", "columns": ["num": "#"]]).get()
+    #expect(one.archive == ["a.md"])
+    #expect(archiveSpec.archive == ["docs/archive/*.md", "docs/old.md"])
+    for bad: Any in ["docs/*/a.md", "/abs.md", "../up.md", 3, ["a.md", ""]] {
+        guard case .failure(let e) = RoadmapSpec.parse(["file": "r.md", "archive": bad, "columns": ["num": "#"]]) else {
+            Issue.record("expected a problem for \(bad)"); continue
+        }
+        #expect(e.list.map(\.path) == ["roadmap.archive"])
+    }
+}
+
+/// Archive files are read with the roadmap as one: rows keep their groups (archived rows first),
+/// links resolve across files, and an ID in both keeps the roadmap's row.
+@Test func archiveFilesAreReadWithTheRoadmap() throws {
+    let repo = try tempDir().appendingPathComponent("app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, "docs/roadmap.md", "# Notes\n\n" + table(["| 900 | not_the_plan | Planned | — |"])
+        + "\n# Plan\n\n## Stage 2\n\n" + table(["| 021 | checkout | Planned | 011, login |", "| 012 | cart | Done | — |"]))
+    // Found by the pattern, by name; the roadmap file itself never counts as an archive.
+    try write(repo, "docs/archive/2026-10.md", "## Stage 1\n\n" + table(["| login | login | Done | — |", "| 011 | sign_up | Done | — |"]))
+    try write(repo, "docs/archive/2026-11.md", "## Stage 2\n\n" + table(["| 012 | cart (old copy) | Done | — |", "| 020 | address | Done | 011 |"]))
+    try write(repo, "docs/archive/notes.txt", "not matched")
+    try write(repo, "docs/old.md", "## Stage 0\n\n" + table(["| 001 | setup | Done | — |"]))
+    try commit(repo, "init")
+
+    let r = try RoadmapReader.read(repo: repo.path, spec: archiveSpec).get()
+    #expect(r.archives.map(\.file) == ["docs/archive/2026-10.md", "docs/archive/2026-11.md", "docs/old.md"])
+    #expect(r.groups.map(\.name) == ["2", "1", "0"])
+    #expect(r.groups[0].rows.map { $0.num! } == ["020", "021", "012"])
+    #expect(r.groups[1].file == "docs/archive/2026-10.md" && r.groups[0].file == nil)
+    #expect(!r.rows.contains { $0.num == "900" })  // section is the roadmap file's
+    // "login" has no digit: an ID only because an archive has a build by that name.
+    #expect(r.rows.first { $0.num == "021" }?.depends == ["011", "login"])
+    #expect(r.duplicates == [.init(num: "012", line: 5, firstLine: 14, file: "docs/archive/2026-11.md", firstFile: nil)])
+    #expect(r.rows.first { $0.num == "012" }?.name == "cart")
+
+    var onDisk = archiveSpec
+    onDisk.fromWorktree = true
+    try write(repo, "docs/archive/2026-12.md", "## Stage 3\n\n" + table(["| 030 | refunds | Done | — |"]))
+    let w = try RoadmapReader.read(repo: repo.path, spec: onDisk).get()
+    #expect(w.archives.map(\.file)[2] == "docs/archive/2026-12.md")
+    #expect(w.groups.map(\.name) == ["2", "1", "3", "0"])
+
+    // A changed archive is a change to the roadmap; an unchanged one isn't.
+    let source = try #require(RoadmapReader.source(repo: repo.path, spec: archiveSpec))
+    #expect(RoadmapReader.unchanged(r, source, archiveSpec))
+    try commit(repo, "add an archive")
+    let after = try #require(RoadmapReader.source(repo: repo.path, spec: archiveSpec))
+    #expect(!RoadmapReader.unchanged(r, after, archiveSpec))
+
+    var config = RepoConfig(status: nil, sweep: nil, source: .none)
+    config.roadmap = archiveSpec
+    let c = WorkflowCheck.roadmap(repo: repo.path, config: config)
+    #expect(c.text.contains("and 4 archive files"))
+    #expect(c.text.contains("012 on line 5 of docs/archive/2026-11.md, first on line 14"))
+    #expect(c.text.contains("line 1 of docs/archive/2026-10.md  1: 2 rows"))
+}
+
+@Test func archiveProblemsSayWhatToDo() throws {
+    let repo = try tempDir().appendingPathComponent("app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, "docs/roadmap.md", "# Plan\n\n## Stage 1\n\n" + table(["| 011 | sign_up | Planned | — |"]))
+    try commit(repo, "init")
+    // A pattern may match nothing yet; a file named outright must be there.
+    guard case .failure(let missing) = RoadmapReader.read(repo: repo.path, spec: archiveSpec) else { Issue.record("expected a problem"); return }
+    #expect(missing.message == "docs/old.md isn't on main")
+    var patternOnly = archiveSpec
+    patternOnly.archive = ["docs/archive/*.md"]
+    #expect(try RoadmapReader.read(repo: repo.path, spec: patternOnly).get().archives.isEmpty)
+
+    try write(repo, "docs/archive/big.md", String(repeating: "x", count: RoadmapReader.maxFile + 1))
+    try commit(repo, "big archive")
+    guard case .failure(let big) = RoadmapReader.read(repo: repo.path, spec: patternOnly) else { Issue.record("expected a problem"); return }
+    #expect(big.message == "docs/archive/big.md is 1024 KB; the limit is 1024 KB")
+    #expect(big.hint == RoadmapReader.archiveTooBigHint)
+}
+
+/// A file's parse is kept while its blob and the spec are the same.
+@Test func eachFilesParseIsKeptUntilItsBlobChanges() {
+    let cache = RoadmapReader.Parsed()
+    var reads = 0
+    func part(_ blob: String, _ spec: RoadmapSpec = archiveSpec) -> Roadmap? {
+        cache.part(repo: "/r", file: "a.md", blob: blob, spec: spec, archive: true) {
+            reads += 1
+            return "## Stage 1\n\n" + table(["| 011 | sign_up | Done | — |"])
+        }
+    }
+    #expect(part("b1")?.rows.count == 1)
+    _ = part("b1")
+    #expect(reads == 1)
+    _ = part("b2")
+    var other = archiveSpec
+    other.status = [:]
+    _ = part("b2", other)
+    #expect(reads == 3)
+    cache.keep(repo: "/r", files: [])
+    _ = part("b2", other)
+    #expect(reads == 4)
+}

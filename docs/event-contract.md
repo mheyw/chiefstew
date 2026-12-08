@@ -251,6 +251,7 @@ Status covers builds in flight only. A repo that writes its plan down (a markdow
   "workflow": { /* … */ },
   "roadmap": {
     "file": "docs/roadmap.md",
+    "archive": ["docs/roadmap-archive/*.md"],  // optional: finished builds moved out (from v0.2.28)
     "group": { "match": "^(?<name>Stage \\d+|Anytime pool)" },
     "columns": { "num": "#", "name": "Build", "status": "Status" },
     "status": {
