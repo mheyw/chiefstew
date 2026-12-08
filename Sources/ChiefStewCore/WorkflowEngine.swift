@@ -331,6 +331,15 @@ public struct WorkflowEngine: Sendable {
                 skipped.append("\(c.num): done (\"\(String(row.state.prefix(50)))\" matches workflow.done)")
                 continue
             }
+            // A checked-out branch skipped the merge check in `candidates` (a fresh branch looks
+            // merged to git). A closed one can't be fresh, so check it now: a repo may remove a
+            // merged build's worktree later, and until then it isn't unmerged work.
+            if c.worktree != nil, c.ref != main, row.flags.contains("closed-unmerged"),
+                let into = mergedInto(c, main: main, upstream: upstream)
+            {
+                skipped.append("\(c.branch): already merged into \(into) (its worktree is still at \(c.worktree!))")
+                continue
+            }
             rows.append(row)
             diagnostics.append(BuildDiagnostics(num: c.num, slug: c.slug, source: source(c), notes: notes))
         }
@@ -416,6 +425,7 @@ public struct WorkflowEngine: Sendable {
         // A branch with no commits beyond main looks exactly like a merged one to git (its tip is
         // already on main). So a worktree that exists counts as in flight (people remove them
         // when done), and a contained branch is only hidden when nothing has it checked out.
+        // A closed one is checked after all, once its state is read (`runExplained`).
         case .worktrees:
             return worktrees.filter { $0.path != repo }.compactMap { w in
                 let ref = w.branch ?? w.head

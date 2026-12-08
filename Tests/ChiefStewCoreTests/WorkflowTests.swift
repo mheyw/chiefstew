@@ -793,3 +793,56 @@ private func commit(_ dir: URL, _ message: String, at date: String) throws {
     // Abandoned work is still skipped.
     #expect(r.skipped.contains { $0.hasPrefix("origin/task/013-coupons: only on origin, no commits for") })
 }
+
+/// A closed build whose branch is merged but whose worktree is still there (the repo removes
+/// worktrees later): it's left out, not reported as unmerged. A closed build that isn't merged
+/// still needs its owner, and an open one cut fresh from main is in flight however git sees it.
+@Test func aMergedBuildWithItsWorktreeLeftBehindIsntUnmerged() throws {
+    let (repo, _) = try sampleRepo()
+    let parent = repo.deletingLastPathComponent()
+    // 021: closed on its branch, fast-forwarded into main, and main records the merge.
+    try run(repo, "checkout", "-q", "-b", "task/021-search", "main")
+    try write(repo, "search.txt", "search")
+    try write(repo, "work/021-search/state.md", "Closed 2030-01-01\n")
+    try run(repo, "add", ".")
+    try commit(repo, "search", at: "2030-01-01T10:00:00Z")
+    try run(repo, "checkout", "-q", "main")
+    try run(repo, "merge", "-q", "--ff-only", "task/021-search")
+    try write(repo, "work/021-search/state.md", "Closed 2030-01-01, merged abc123\n")
+    try run(repo, "add", ".")
+    try commit(repo, "record merge 021", at: "2030-01-01T11:00:00Z")
+    // 022: closed on its branch, never merged.
+    try run(repo, "checkout", "-q", "-b", "task/022-export", "main")
+    try write(repo, "export.txt", "export")
+    try write(repo, "work/022-export/state.md", "Closed 2030-01-02\n")
+    try run(repo, "add", ".")
+    try commit(repo, "export", at: "2030-01-02T10:00:00Z")
+    try run(repo, "checkout", "-q", "main")
+    // 023: claimed on main, its branch cut there with nothing of its own yet.
+    try write(repo, "work/023-themes/state.md", "Building\n")
+    try run(repo, "add", ".")
+    try commit(repo, "claim 023", at: "2030-01-03T10:00:00Z")
+    try run(repo, "branch", "-q", "task/023-themes", "main")
+    for b in ["021-search", "022-export", "023-themes"] {
+        try run(repo, "worktree", "add", "-q", parent.appendingPathComponent("app.\(b)").path, "task/\(b)")
+    }
+
+    let base: [String: Any] = [
+        "builds": ["from": "branches", "branch": "task/{num}-{slug}", "folder": "work/{num}-{slug}"],
+        "state": ["file": "state.md"], "closed": ["state": "^Closed"],
+    ]
+    var withMerged = base
+    withMerged["merged"] = ["state": "merged \\w+$"]
+    for json in [withMerged, base] {
+        let r = WorkflowEngine(repo: repo.path, spec: try WorkflowSpec.parse(json).get()).runExplained()
+        #expect(r.report.builds.map(\.num) == ["022", "023"])
+        #expect(r.skipped.contains { $0.hasPrefix("task/021-search: already merged into main (its worktree is still at") })
+        #expect(r.report.builds.first { $0.num == "022" }?.flags == ["closed-unmerged"])
+        #expect(r.report.builds.first { $0.num == "023" }?.flags.contains("closed-unmerged") == false)
+
+        let snap = RepoSnapshot(path: repo.path, status: r.report, statusAt: Date())
+        let board = Board.make(repos: [snap], agents: [], now: Date())
+        let unmerged = (board.needsYou + board.team).filter { if case .unmerged = $0.kind { true } else { false } }
+        #expect(unmerged.map { $0.card?.num } == ["022"])
+    }
+}
