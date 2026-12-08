@@ -58,7 +58,7 @@ We follow the shapes, not the platforms: no API server, no registry, no event br
   - **A column:** `columns.depends` (a cell listing IDs, e.g. `012, 014`). It's sturdier than prose, and `check` suggests it when the regex finds IDs that don't exist.
   - `columns.summary` (optional) gives the node's summary.
 - Older copies ignore the new top-level `plan` and `id` keys (they're only listed as unknown by `check`), so committing them breaks nothing for teammates who haven't updated.
-- `plan.file` is read from git on the same branch as the roadmap (§ 4c), keyed on its blob ID, with the same 256 KB limit.
+- `plan.file` is read from git on the same branch as the roadmap (§ 4c), keyed on its blob ID, 256 KB at most (the roadmap's own limit is now 1 MB).
 - `plan.command` follows § 6: read-only, the same environment as status, killed after 20 s.
 
 ### A `Build` (one line of the plan file)

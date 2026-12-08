@@ -201,11 +201,14 @@ public enum PlanReader {
         }
     }
 
+    /// One file is read, so splitting doesn't help; moving finished entries out does.
+    static let tooBigHint = "Move finished entries to a file the config doesn't read, and remove every link to them in what's left: a link to a build that isn't listed reads as unknown, and blocks a build still to do."
+
     /// A file's text as committed on the roadmap's branch (contract § 4c), or on disk with
     /// `worktree`; 256 KB at most. `what` names it in a hint ("The plan").
     static func gitText(repo: String, file: String, worktree: Bool, what: String) -> Result<(text: String, ref: String, commit: String, blob: String, bytes: Int, fromOrigin: Bool, fetchedAt: Date?), RoadmapProblem> {
         if worktree {
-            return RoadmapReader.worktreeText(repo: repo, file: file).map { t in
+            return RoadmapReader.worktreeText(repo: repo, file: file, limit: WorkflowEngine.maxFile, hint: tooBigHint).map { t in
                 (t.text, RoadmapReader.worktreeRef, "", t.blob, t.bytes, false, nil)
             }
         }
@@ -224,9 +227,7 @@ public enum PlanReader {
         }
         let bytes = git.run(["cat-file", "-s", blob]).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
         guard bytes <= WorkflowEngine.maxFile else {
-            return .failure(.init(
-                message: "\(file) is \(bytes / 1024) KB; the limit is \(WorkflowEngine.maxFile / 1024) KB",
-                hint: "Move finished entries to another file, or split it."))
+            return .failure(RoadmapReader.tooBig(file, bytes, limit: WorkflowEngine.maxFile, hint: tooBigHint))
         }
         guard let text = git.run(["cat-file", "blob", blob]) else {
             return .failure(.init(message: "couldn't read \(file) from \(ref)", hint: nil))

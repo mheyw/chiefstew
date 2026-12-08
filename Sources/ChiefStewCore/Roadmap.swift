@@ -757,17 +757,29 @@ public enum RoadmapReader {
     /// The ref shown for a file read with `--worktree`.
     public static let worktreeRef = "the working tree"
 
+    /// The most a roadmap file may hold. More than other files (`WorkflowEngine.maxFile`): a
+    /// roadmap keeps every build, done ones too, so it only grows. Parsing it and building the
+    /// graph takes about a third of a second per MB, and the app does that off the main thread,
+    /// only when the file's blob changes.
+    public static let maxFile = 1024 * 1024
+
+    /// What to do about a roadmap over `maxFile`. `section` doesn't help: the limit is on the
+    /// whole file, which is read before any section is taken.
+    static let tooBigHint = "Move finished builds to a file the roadmap config doesn't read, and remove every link to or from them in what's left (depends and order cells, links-table rows): a link to a build that isn't in the file reads as unknown, and blocks a build still to do."
+
+    static func tooBig(_ file: String, _ bytes: Int, limit: Int, hint: String) -> RoadmapProblem {
+        .init(message: "\(file) is \(bytes / 1024) KB; the limit is \(limit / 1024) KB", hint: hint)
+    }
+
     /// A file as it is on disk (`--worktree`): its text, the blob ID git would give it, and its size.
-    static func worktreeText(repo: String, file: String) -> Result<(text: String, blob: String, bytes: Int), RoadmapProblem> {
+    static func worktreeText(
+        repo: String, file: String, limit: Int, hint: String
+    ) -> Result<(text: String, blob: String, bytes: Int), RoadmapProblem> {
         let path = (PathMatch.normalize(repo) as NSString).appendingPathComponent(file)
         guard let data = FileManager.default.contents(atPath: path) else {
             return .failure(.init(message: "\(file) isn't in the working tree", hint: "Check the path in .chiefstew.json."))
         }
-        guard data.count <= WorkflowEngine.maxFile else {
-            return .failure(.init(
-                message: "\(file) is \(data.count / 1024) KB; the limit is \(WorkflowEngine.maxFile / 1024) KB",
-                hint: "Split the file, or point roadmap.section at the part with the plan."))
-        }
+        guard data.count <= limit else { return .failure(tooBig(file, data.count, limit: limit, hint: hint)) }
         let blob = GitReader(repo: PathMatch.normalize(repo)).run(["hash-object", "--", file])?
             .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         return .success((String(decoding: data, as: UTF8.self), blob, data.count))
@@ -775,7 +787,7 @@ public enum RoadmapReader {
 
     public static func read(repo: String, spec: RoadmapSpec) -> Result<Roadmap, RoadmapProblem> {
         if spec.fromWorktree {
-            return worktreeText(repo: repo, file: spec.file).map { t in
+            return worktreeText(repo: repo, file: spec.file, limit: maxFile, hint: tooBigHint).map { t in
                 var roadmap = RoadmapParser.parse(t.text, spec)
                 roadmap.file = spec.file
                 roadmap.ref = worktreeRef
@@ -798,11 +810,7 @@ public enum RoadmapReader {
                 hint: "The roadmap is read from \(ref) in git, so it must be committed there. Check the path in .chiefstew.json."))
         }
         let bytes = git.run(["cat-file", "-s", blob]).flatMap { Int($0.trimmingCharacters(in: .whitespacesAndNewlines)) } ?? 0
-        guard bytes <= WorkflowEngine.maxFile else {
-            return .failure(.init(
-                message: "\(spec.file) is \(bytes / 1024) KB; the limit is \(WorkflowEngine.maxFile / 1024) KB",
-                hint: "Split the file, or point roadmap.section at the part with the plan."))
-        }
+        guard bytes <= maxFile else { return .failure(tooBig(spec.file, bytes, limit: maxFile, hint: tooBigHint)) }
         guard let text = git.run(["cat-file", "blob", blob]) else {
             return .failure(.init(message: "couldn't read \(spec.file) from \(ref)", hint: nil))
         }

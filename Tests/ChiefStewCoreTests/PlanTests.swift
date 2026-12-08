@@ -949,3 +949,34 @@ private func ordered(_ id: String, _ lifecycle: Lifecycle = .planned, deps: [Str
     let r = try RoadmapReader.read(repo: repo.path, spec: spec).get()
     #expect(r.rows.map(\.num) == ["011"] && r.ref == RoadmapReader.worktreeRef)
 }
+
+/// The hint for a roadmap over its limit says to move finished builds out after removing every
+/// link to or from them. Following it leaves a roadmap `check` passes; moving them alone doesn't.
+@Test func theTooBigHintIsAFixThatWorks() throws {
+    let config = ##"{ v: 1, roadmap: { file: "docs/roadmap.md", columns: { num: "#", name: "Build", status: "Status", depends: ["Needs", "Needs and notes"] }, status: { done: "^Done", planned: "^Planned" }, depends: { section: "Order of work" } } }"##
+    func roadmap(_ links: [String], _ rows: [String]) -> String {
+        "# Roadmap\n\n## Order of work\n\n| # | Needs and notes |\n|---|---|\n" + links.map { $0 + "\n" }.joined()
+            + "\n## Stage 1\n\n| # | Build | Status | Needs |\n|---|---|---|---|\n" + rows.map { $0 + "\n" }.joined()
+    }
+    let rows = ["| 011 | Login | Done | — |", "| 012 | Cart | Done | 011 |", "| 013 | Checkout | Planned | 012 |"]
+    let links = ["| 012 | 011 |", "| 013 | 012, 011 |"]
+    let repo = try tempDir().appendingPathComponent("my-app")
+    try FileManager.default.createDirectory(at: repo, withIntermediateDirectories: true)
+    try git(repo, "init", "-q", "-b", "main")
+    try write(repo, ".chiefstew.json", config)
+    try write(repo, "docs/roadmap.md", roadmap(links, rows))
+    try commit(repo, "init")
+    #expect(WorkflowCheck.run(repo: repo.path).ok)
+
+    // Moving 012 out alone leaves links to it, and its own links-table row.
+    try write(repo, "docs/roadmap.md", roadmap(links, [rows[0], rows[2]]))
+    try commit(repo, "move 012 only")
+    #expect(!WorkflowCheck.run(repo: repo.path).ok)
+
+    // As the hint says: every link to or from 012 goes too.
+    try write(repo, "docs/roadmap.md", roadmap(["| 013 | 011 |"], [rows[0], "| 013 | Checkout | Planned | — |"]))
+    try commit(repo, "move 012 as the hint says")
+    let r = WorkflowCheck.run(repo: repo.path)
+    #expect(r.ok, "\(r.text)")
+    #expect(RoadmapReader.tooBigHint.contains("every link to or from them"))
+}

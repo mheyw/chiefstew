@@ -314,11 +314,23 @@ private func roadmapRepo() throws -> URL {
     guard case .failure(let p) = RoadmapReader.read(repo: repo.path, spec: missing) else { Issue.record("expected a problem"); return }
     #expect(p.message == "docs/nope.md isn't on main")
 
-    try write(repo, "docs/roadmap.md", String(repeating: "x", count: WorkflowEngine.maxFile + 1))
+    // A roadmap keeps its done builds, so it may be bigger than other files.
+    let original = try String(contentsOf: repo.appendingPathComponent("docs/roadmap.md"), encoding: .utf8)
+    try write(repo, "docs/roadmap.md", original + "\n" + String(repeating: "x", count: WorkflowEngine.maxFile + 1))
+    try commit(repo, "bigger than other files")
+    #expect(try RoadmapReader.read(repo: repo.path, spec: spec).get().rows.count == 12)
+
+    try write(repo, "docs/roadmap.md", String(repeating: "x", count: RoadmapReader.maxFile + 1))
     try commit(repo, "big")
-    guard case .failure(let big) = RoadmapReader.read(repo: repo.path, spec: spec) else { Issue.record("expected a problem"); return }
-    #expect(big.message.contains("the limit is 256 KB"))
-    #expect(big.hint?.contains("roadmap.section") == true)
+    var onDisk = spec
+    onDisk.fromWorktree = true
+    for s in [spec, onDisk] {
+        guard case .failure(let big) = RoadmapReader.read(repo: repo.path, spec: s) else { Issue.record("expected a problem"); continue }
+        #expect(big.message == "docs/roadmap.md is 1024 KB; the limit is 1024 KB")
+        // The limit is on the whole file, so a section can't help: the hint says what does.
+        #expect(big.hint?.contains("section") == false)
+        #expect(big.hint?.hasPrefix("Move finished builds") == true)
+    }
 
     let empty = try tempDir()
     try git(empty, "init", "-q", "-b", "main")

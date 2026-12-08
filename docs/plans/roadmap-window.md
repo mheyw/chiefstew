@@ -85,7 +85,7 @@ Copy follows the panel's rules: plain words, and no em dashes (headings are trim
 - **`RepoConfig`:** reads `roadmap` alongside `workflow` or `status`, or on its own. It gains `roadmap: RoadmapSpec?` and `roadmapProblem: String?`, so a broken roadmap is reported without failing the whole `load` result. A roadmap-only config is valid: agents-only status, plus the roadmap. `check` warns about unknown top-level keys.
 - **Source branch:** `RoadmapReader.ref()` is the branch merge detection uses (see the contract). It's origin's default branch when that contains the local default branch, else the local default branch. It never falls back to `HEAD`: no default branch is a reported problem.
 - **`RoadmapReader`:**
-  - Check the blob size first (`cat-file -s`), so a file over 256 KB is a stated problem, not a silent nil.
+  - Check the blob size first (`cat-file -s`), so a file over the limit (256 KB then; 1 MB now) is a stated problem, not a silent nil.
   - Read the file (`show`) and skip fenced blocks.
   - Build a heading tree. Each table is assigned to its closest ancestor heading that matches `group.match`.
   - Map columns by header name. Parse table rows, handling `\|`, `|` inside backticks, missing outer pipes and alignment rows.
@@ -179,7 +179,7 @@ If the first isn't true, revisit the Roadmap view before adding anything else to
 | Risk | Mitigation |
 |---|---|
 | A plan written as prose, not tables | Out of scope. `check` explains what was skipped. |
-| A roadmap file growing past 256 KB | `check` states the size against the limit, and the problem says how to fix it: split the file, or use `section`. |
+| A roadmap file growing past 256 KB | `check` states the size against the limit, and the problem says how to fix it: move finished builds out, with every link to or from them. (`section` can't help: the limit is on the whole file. The roadmap's limit is 1 MB, others' 256 KB.) |
 | The file and status disagree | Status wins for anything live. "In progress in the plan, not in status" is shown, not hidden. |
 | The roadmap from origin is as old as the last fetch | Chief Stew never fetches. It says "as of last fetch …", as it already does for origin-only builds. |
 | The window and panel drifting apart | Both render the same `Board`; there's no second source of truth. |
